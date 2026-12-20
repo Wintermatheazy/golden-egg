@@ -1,0 +1,812 @@
+#!/usr/bin/env python3
+"""班级元旦「捡金蛋」活动网站原型。
+
+Flask + SQLite，单文件。手机优先，红金配色。
+运行： .venv/bin/python app.py   （默认 http://0.0.0.0:8000）
+环境变量：
+  ADMIN_PASSWORD  管理员口令（默认 egg2027，部署前务必修改）
+  SECRET_KEY      会话与二维码签名密钥（部署前务必修改为随机长字符串）
+  PORT            监听端口（默认 8000）
+  BASE_URL        二维码里用的站点地址，如 http://1.2.3.4:8000；不填则按访问地址自动生成
+"""
+import hashlib
+import hmac
+import io
+import os
+import random
+import sqlite3
+import base64
+from datetime import datetime, date
+
+from flask import Flask, request, session, redirect, url_for, abort, g
+
+try:
+    import qrcode
+except ImportError:  # pragma: no cover
+    qrcode = None
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE_DIR, "golden_egg.db")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "egg2027")
+SECRET_KEY = os.environ.get("SECRET_KEY", "dev-secret-change-me")
+BASE_URL = os.environ.get("BASE_URL", "").rstrip("/")
+PORT = int(os.environ.get("PORT", "8000"))
+
+TIERS = {
+    "normal": {"name": "普通蛋", "points": 1, "emoji": "🥚", "color": "#b7791f"},
+    "silver": {"name": "银蛋", "points": 3, "emoji": "🥈", "color": "#6b7280"},
+    "gold":   {"name": "金蛋", "points": 5, "emoji": "🏆", "color": "#d97706"},
+}
+CRIT_RATE = 0.10          # 暴击概率
+DEFAULT_QUOTA = 20        # 每码领取名额
+DEFAULT_DAILY_LIMIT = 5   # 每人每天上限
+DEFAULT_DEADLINE = "2026-12-30 23:59"
+
+app = Flask(__name__)
+app.secret_key = SECRET_KEY
+
+
+# ---------------- 数据库 ----------------
+def db():
+    if "db" not in g:
+        g.db = sqlite3.connect(DB_PATH)
+        g.db.row_factory = sqlite3.Row
+        g.db.execute("PRAGMA journal_mode=WAL")
+    return g.db
+
+
+@app.teardown_appcontext
+def close_db(exc):
+    conn = g.pop("db", None)
+    if conn is not None:
+        conn.close()
+
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS players(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            student_id TEXT UNIQUE NOT NULL,
+            name TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS eggs(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code_no TEXT UNIQUE NOT NULL,
+            tier TEXT NOT NULL,
+            points INTEGER NOT NULL,
+            quota INTEGER NOT NULL DEFAULT 20,
+            claimed INTEGER NOT NULL DEFAULT 0,
+            note TEXT DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS claims(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            player_id INTEGER NOT NULL,
+            egg_id INTEGER NOT NULL,
+            points_awarded INTEGER NOT NULL,
+            crit INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            UNIQUE(player_id, egg_id)
+        );
+        CREATE TABLE IF NOT EXISTS settings(
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        """
+    )
+    defaults = {
+        "activity_open": "1",
+        "deadline": DEFAULT_DEADLINE,
+        "daily_limit": str(DEFAULT_DAILY_LIMIT),
+    }
+    for k, v in defaults.items():
+        conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
+    conn.commit()
+    conn.close()
+
+
+def get_setting(key, default=""):
+    row = db().execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_setting(key, value):
+    db().execute(
+        "INSERT INTO settings(key,value) VALUES(?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, value),
+    )
+    db().commit()
+
+
+# ---------------- 二维码 token（HMAC 签名，防伪造） ----------------
+def make_token(egg_id: int) -> str:
+    sig = hmac.new(SECRET_KEY.encode(), f"egg:{egg_id}".encode(),
+                   hashlib.sha256).hexdigest()[:20]
+    return f"{egg_id}.{sig}"
+
+
+def parse_token(token: str):
+    try:
+        egg_id_s, sig = token.split(".", 1)
+        egg_id = int(egg_id_s)
+    except (ValueError, AttributeError):
+        return None
+    expected = hmac.new(SECRET_KEY.encode(), f"egg:{egg_id}".encode(),
+                        hashlib.sha256).hexdigest()[:20]
+    if not hmac.compare_digest(sig, expected):
+        return None
+    return egg_id
+
+
+def egg_url(egg_id: int) -> str:
+    base = BASE_URL or request.host_url.rstrip("/")
+    return f"{base}/egg/{make_token(egg_id)}"
+
+
+def qr_data_uri(text: str) -> str:
+    if qrcode is None:
+        return ""
+    img = qrcode.make(text)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+# ---------------- 工具 ----------------
+def now_str():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def current_player():
+    pid = session.get("player_id")
+    if not pid:
+        return None
+    return db().execute("SELECT * FROM players WHERE id=?", (pid,)).fetchone()
+
+
+def player_stats(player_id):
+    row = db().execute(
+        "SELECT COUNT(*) AS n, COALESCE(SUM(points_awarded),0) AS pts "
+        "FROM claims WHERE player_id=?", (player_id,)).fetchone()
+    return row["n"], row["pts"]
+
+
+def leaderboard():
+    rows = db().execute(
+        """
+        SELECT p.id, p.student_id, p.name,
+               COUNT(c.id) AS eggs, COALESCE(SUM(c.points_awarded),0) AS pts
+        FROM players p LEFT JOIN claims c ON c.player_id = p.id
+        GROUP BY p.id
+        ORDER BY pts DESC, eggs DESC, p.id ASC
+        """).fetchall()
+    return rows
+
+
+def recent_feed(limit=20):
+    return db().execute(
+        """
+        SELECT p.name, e.tier, c.points_awarded, c.crit, c.created_at
+        FROM claims c
+        JOIN players p ON p.id = c.player_id
+        JOIN eggs e ON e.id = c.egg_id
+        ORDER BY c.id DESC LIMIT ?
+        """, (limit,)).fetchall()
+
+
+def esc(s):
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+# ---------------- 页面骨架（红金喜庆、手机优先） ----------------
+CSS = """
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;min-height:100vh;color:#f2e9d8;
+font-family:-apple-system,BlinkMacSystemFont,'Helvetica Neue','PingFang SC','Microsoft YaHei',sans-serif;
+background:
+ radial-gradient(ellipse 80% 42% at 50% -8%,rgba(160,42,42,.34),transparent 62%),
+ radial-gradient(ellipse 60% 34% at 50% 112%,rgba(120,26,26,.26),transparent 65%),
+ linear-gradient(180deg,#1c0809 0%,#240b0c 46%,#180607 100%);
+background-attachment:fixed;-webkit-font-smoothing:antialiased}
+.wrap{max-width:560px;margin:0 auto;padding:8px 20px 104px;position:relative;z-index:2}
+.wrap>*{animation:riseIn .6s cubic-bezier(.22,.8,.3,1) both}
+.wrap>*:nth-child(2){animation-delay:.07s}.wrap>*:nth-child(3){animation-delay:.14s}
+.wrap>*:nth-child(4){animation-delay:.21s}.wrap>*:nth-child(5){animation-delay:.28s}
+@keyframes riseIn{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+.eyebrow{font-size:11px;letter-spacing:.42em;text-transform:uppercase;color:#c9a45c;
+text-align:center;font-weight:600}
+h1{font-size:24px;font-weight:600;letter-spacing:.14em;text-align:center;
+margin:26px 0 6px;color:#f6eeda}
+.sub{text-align:center;color:#a89a83;font-size:13px;letter-spacing:.08em;margin-bottom:16px}
+.hairline{width:44px;height:1px;margin:14px auto;
+background:linear-gradient(90deg,transparent,#c9a45c,transparent)}
+/* ---- 首页头图 ---- */
+.hero{position:relative;text-align:center;padding:34px 0 6px}
+.hero-title{font-size:40px;font-weight:600;letter-spacing:.22em;text-indent:.22em;
+margin:16px 0 8px;line-height:1.2;color:#f6eeda}
+.hero-title .gold{color:#d8b36a}
+.hero-sub{color:#a89a83;font-size:13px;letter-spacing:.34em;text-indent:.34em;margin:0}
+.hero-meta{display:inline-block;margin-top:20px;padding:6px 18px;
+border:1px solid rgba(201,164,92,.4);border-radius:999px;color:#d8c49a;
+font-size:12px;letter-spacing:.12em;background:rgba(255,255,255,.03)}
+.hero-egg{position:relative;width:150px;margin:26px auto 4px}
+.hero-egg .egg-svg{width:100%;display:block;animation:breathe 4.6s ease-in-out infinite;
+filter:drop-shadow(0 18px 34px rgba(0,0,0,.55)) drop-shadow(0 0 44px rgba(216,179,106,.28))}
+.hero-egg::after{content:'';position:absolute;left:22%;right:22%;bottom:-12px;height:12px;border-radius:50%;
+background:radial-gradient(ellipse,rgba(0,0,0,.55),transparent 70%);animation:shadowPulse 4.6s ease-in-out infinite}
+@keyframes breathe{0%,100%{transform:translateY(0)}50%{transform:translateY(-9px)}}
+@keyframes shadowPulse{0%,100%{transform:scaleX(1);opacity:.85}50%{transform:scaleX(.74);opacity:.45}}
+/* ---- 金色微粒 ---- */
+.dust{position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:1}
+.dust i{position:absolute;top:-8px;border-radius:50%;
+background:radial-gradient(circle,#e8cf96,rgba(201,164,92,0) 70%);
+animation:dustFall linear infinite}
+@keyframes dustFall{0%{transform:translate3d(0,-3vh,0)}100%{transform:translate3d(var(--drift,20px),104vh,0)}}
+/* ---- 卡片与按钮：深色玻璃拟态 ---- */
+.card{position:relative;background:rgba(255,248,235,.045);color:#f2e9d8;border-radius:20px;
+padding:22px 20px;margin:16px 0;border:1px solid rgba(201,164,92,.22);
+box-shadow:0 18px 40px rgba(0,0,0,.38);backdrop-filter:blur(10px)}
+.card h2{margin:0 0 14px;font-size:15px;font-weight:600;letter-spacing:.24em;color:#e6d5ae;
+display:flex;align-items:center;gap:12px}
+.card h2::after{content:'';flex:1;height:1px;
+background:linear-gradient(90deg,rgba(201,164,92,.45),transparent)}
+label{display:block;font-size:13px;color:#a89a83;letter-spacing:.06em;margin-top:8px}
+input,select{width:100%;padding:13px 14px;border:1px solid rgba(201,164,92,.3);border-radius:12px;
+font-size:16px;margin:7px 0;background:rgba(0,0,0,.28);color:#f6eeda;outline:none;
+transition:border-color .2s,box-shadow .2s}
+input::placeholder{color:#7d705c}
+input:focus,select:focus{border-color:rgba(216,179,106,.75);
+box-shadow:0 0 0 3px rgba(201,164,92,.16)}
+select option{color:#222}
+.btn{display:block;width:100%;padding:14px;border:1px solid rgba(216,179,106,.85);border-radius:999px;
+font-size:15px;font-weight:600;letter-spacing:.28em;text-indent:.28em;
+background:linear-gradient(180deg,#dcb96f,#c9a45c);color:#2a1408;cursor:pointer;text-align:center;
+text-decoration:none;margin:12px 0;transition:transform .12s,filter .2s,background .2s}
+.btn:hover{filter:brightness(1.07)}
+.btn:active{transform:scale(.985)}
+.btn.gray{background:transparent;color:#d8c49a;border-color:rgba(201,164,92,.45)}
+.btn.gray:hover{background:rgba(201,164,92,.08)}
+table{width:100%;border-collapse:collapse;font-size:15px}
+td,th{padding:11px 6px;border-bottom:1px solid rgba(201,164,92,.14);text-align:left;
+color:#e9dec9;font-weight:400}
+th{color:#a89a83;font-size:12px;letter-spacing:.18em}
+tr:last-child td{border-bottom:0}
+tr.me td{color:#f0d9a0;font-weight:600}
+.feed{font-size:14px;line-height:1.6;color:#cbbd9f}
+.feed div{padding:8px 2px;border-bottom:1px solid rgba(201,164,92,.1)}
+.feed div:last-child{border-bottom:0}
+.big{font-size:40px;text-align:center;margin:8px 0;font-weight:600;letter-spacing:.04em;color:#f6eeda}
+.center{text-align:center}.muted{color:#a89a83;font-size:13px;letter-spacing:.04em}
+.badge{display:inline-block;border:1px solid rgba(216,179,106,.6);color:#e8cf96;
+border-radius:999px;padding:1px 10px;font-size:12px;letter-spacing:.1em}
+/* ---- 底部导航 ---- */
+.nav{position:fixed;left:0;right:0;bottom:0;z-index:9;display:flex;
+background:rgba(22,7,8,.82);backdrop-filter:blur(14px);
+border-top:1px solid rgba(201,164,92,.22);padding-bottom:env(safe-area-inset-bottom)}
+.nav a{flex:1;text-align:center;color:#a89a83;text-decoration:none;padding:9px 0 10px;
+font-size:12px;letter-spacing:.24em;text-indent:.24em;
+display:flex;flex-direction:column;align-items:center;gap:3px;transition:color .2s}
+.nav a:active{color:#e8cf96}
+.nav svg{width:21px;height:21px}
+/* ---- 成功页光晕与金屑 ---- */
+.confetti{position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:20}
+.confetti i{position:absolute;top:-12px;width:3px;height:11px;border-radius:2px;opacity:.9;
+animation:fall 3.2s linear forwards}
+@keyframes fall{to{transform:translateY(108vh) rotate(540deg)}}
+@keyframes pop{0%{transform:scale(.6);opacity:0}60%{transform:scale(1.06)}100%{transform:scale(1);opacity:1}}
+.pop{animation:pop .7s cubic-bezier(.22,.9,.3,1.15)}
+.egg-stage{position:relative;width:176px;height:176px;margin:10px auto}
+.halo{position:absolute;inset:-8px;border-radius:50%;
+background:radial-gradient(circle,rgba(216,179,106,.34) 0%,rgba(216,179,106,.12) 46%,transparent 68%);
+animation:haloPulse 2.6s ease-in-out infinite}
+.halo::after{content:'';position:absolute;inset:16px;border-radius:50%;
+border:1px solid rgba(216,179,106,.4)}
+@keyframes haloPulse{0%,100%{transform:scale(1);opacity:.85}50%{transform:scale(1.09);opacity:1}}
+.egg-stage .egg-svg{position:relative;width:100%;height:100%;
+filter:drop-shadow(0 0 34px rgba(216,179,106,.5));animation:breathe 4.2s ease-in-out infinite}
+.egg-stage.crit{width:196px;height:196px}
+.egg-stage.crit .halo{background:radial-gradient(circle,rgba(232,207,150,.5) 0%,rgba(216,179,106,.18) 48%,transparent 70%);
+animation-duration:1.5s}
+.score-pop{font-size:36px;font-weight:600;letter-spacing:.06em;color:#e8cf96;margin:8px 0 2px;
+animation:pop .7s .12s cubic-bezier(.22,.9,.3,1.15) both}
+.crit-banner{display:inline-block;font-size:14px;font-weight:600;letter-spacing:.34em;text-indent:.34em;
+margin:10px 0 2px;color:#f0d9a0;border-top:1px solid rgba(216,179,106,.65);
+border-bottom:1px solid rgba(216,179,106,.65);padding:8px 22px;animation:pop .6s both}
+.remain-bar{height:3px;border-radius:999px;background:rgba(201,164,92,.2);overflow:hidden;margin:16px 8px 8px}
+.remain-bar i{display:block;height:100%;border-radius:999px;
+background:linear-gradient(90deg,#a8843f,#e8cf96);transition:width .9s ease}
+/* ---- 排行榜：简约列表 ---- */
+.rank-row{display:flex;align-items:center;gap:14px;padding:13px 2px;
+border-bottom:1px solid rgba(201,164,92,.14)}
+.rank-row:last-child{border-bottom:0}
+.rank-no{width:30px;height:30px;flex:none;border-radius:50%;display:flex;align-items:center;
+justify-content:center;font-size:13px;color:#a89a83;border:1px solid rgba(201,164,92,.28)}
+.rank-row.top1 .rank-no{background:linear-gradient(160deg,#ecd29a,#c9a45c);color:#2a1408;border:0;font-weight:700}
+.rank-row.top2 .rank-no{background:linear-gradient(160deg,#e8e8ea,#a9adb5);color:#26262a;border:0;font-weight:700}
+.rank-row.top3 .rank-no{background:linear-gradient(160deg,#e0aa7e,#b0713e);color:#2a1408;border:0;font-weight:700}
+.rank-name{flex:1;min-width:0;font-size:16px;color:#f2e9d8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rank-row.me .rank-name{color:#f0d9a0;font-weight:600}
+.rank-meta{font-size:13px;color:#a89a83;letter-spacing:.04em}
+.rank-pts{font-size:17px;font-weight:600;color:#e8cf96;min-width:64px;text-align:right}
+.rank-pts small{font-size:12px;color:#a89a83;font-weight:400}
+.medal-note{font-size:12px;color:#7d705c;letter-spacing:.14em;margin-top:10px}
+@media (prefers-reduced-motion:reduce){
+ .dust,.confetti{display:none}
+ *{animation-duration:.01s !important;animation-iteration-count:1 !important}
+}
+"""
+
+
+# ---------------- SVG 视觉元素（纯手绘，无外部资源） ----------------
+_EGG_COLORS = {
+    "normal": ("#f7ead2", "#e3c491", "#b98d4e"),
+    "silver": ("#f4f4f6", "#c9ccd2", "#8b9099"),
+    "gold":   ("#f9ecc8", "#e3c078", "#b98d4e"),
+}
+
+
+def egg_svg(tier="gold", cracked=False):
+    """极简金蛋：细腻渐变蛋体 + 一道细金线环 + 柔光高光。"""
+    c1, c2, c3 = _EGG_COLORS.get(tier, _EGG_COLORS["gold"])
+    gid = f"eggGrad-{tier}"
+    crack = ""
+    if cracked:
+        crack = ('<path d="M16 64 L31 55 L43 66 L55 53 L67 65 L79 56 L86 62" '
+                 'fill="none" stroke="#8a6428" stroke-width="1.6" '
+                 'stroke-linejoin="round" stroke-linecap="round" opacity=".85"/>')
+    return f"""<svg class="egg-svg" viewBox="0 0 100 104" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+<defs><radialGradient id="{gid}" cx="38%" cy="24%" r="88%">
+<stop offset="0%" stop-color="{c1}"/><stop offset="55%" stop-color="{c2}"/>
+<stop offset="100%" stop-color="{c3}"/></radialGradient></defs>
+<path d="M50 4 C69 4 87 37 87 62 C87 85 70 99 50 99 C30 99 13 85 13 62 C13 37 31 4 50 4 Z"
+ fill="{c2}"/>
+<path d="M50 4 C69 4 87 37 87 62 C87 85 70 99 50 99 C30 99 13 85 13 62 C13 37 31 4 50 4 Z"
+ fill="url(#{gid})"/>
+<path d="M14.6 58 Q50 68 85.4 58" fill="none" stroke="#fff6de" stroke-width="1.1" opacity=".65"/>
+<ellipse cx="36" cy="29" rx="8" ry="14" fill="#ffffff" opacity=".38" transform="rotate(-16 36 29)"/>
+{crack}</svg>"""
+
+
+
+
+_NAV_ICONS = {
+    "home": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11 12 3l9 8"/><path d="M5 10v10h14V10"/><path d="M10 20v-6h4v6"/></svg>',
+    "trophy": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4h10v5a5 5 0 0 1-10 0z"/><path d="M7 5H4a3 3 0 0 0 3 4M17 5h3a3 3 0 0 1-3 4"/><path d="M12 14v3M8 21h8M10 17h4l.6 4H9.4z"/></svg>',
+    "egg": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3c3.4 0 6.5 5.2 6.5 10a6.5 6.5 0 1 1-13 0C5.5 8.2 8.6 3 12 3z"/></svg>',
+}
+
+_DUST_JS = """<script>
+(function(){var box=document.createElement('div');box.className='dust';
+for(var i=0;i<30;i++){var f=document.createElement('i');var sz=3+Math.random()*5;
+f.style.width=f.style.height=sz.toFixed(1)+'px';f.style.left=(Math.random()*100)+'%';
+f.style.opacity=(0.25+Math.random()*0.5).toFixed(2);
+f.style.setProperty('--drift',(Math.random()*90-45).toFixed(0)+'px');
+f.style.animationDuration=(11+Math.random()*10).toFixed(1)+'s';
+f.style.animationDelay=(-Math.random()*16).toFixed(1)+'s';box.appendChild(f);}
+document.body.appendChild(box);})();
+</script>"""
+
+
+def page(title, body, player=None):
+    nav = (f'<div class="nav"><a href="/">{_NAV_ICONS["home"]}首页</a>'
+           f'<a href="/#board">{_NAV_ICONS["trophy"]}排行榜</a>'
+           f'<a href="/me">{_NAV_ICONS["egg"]}我的</a></div>')
+    return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{esc(title)}</title><style>{CSS}</style></head>
+<body><div class="wrap">{body}</div>{nav}{_DUST_JS}</body></html>"""
+
+
+def confetti_html(count=90):
+    colors = ["#c9a45c", "#e8cf96", "#a8843f", "#f2e3ba"]
+    pieces = "".join(
+        f'<i style="left:{random.randint(0,100)}%;background:{random.choice(colors)};'
+        f'animation-delay:{random.uniform(0,0.8):.2f}s"></i>' for _ in range(count))
+    return f'<div class="confetti">{pieces}</div>'
+
+
+# ---------------- 玩家路由 ----------------
+@app.route("/")
+def index():
+    player = current_player()
+    board = leaderboard()
+    feed = recent_feed()
+    deadline = get_setting("deadline", DEFAULT_DEADLINE)
+    is_open = get_setting("activity_open", "1") == "1"
+
+    body = f"""<div class="hero">
+    <div class="eyebrow">New Year Egg Hunt</div>
+    <div class="hero-title">元旦<span class="gold">捡金蛋</span></div>
+    <div class="hero-sub">全 班 一 起 找 蛋</div>
+    <div class="hero-egg">{egg_svg('gold')}</div>
+    <div><span class="hero-meta">{'活动进行中' if is_open else '活动暂未开放'}
+    · 统计截止 {esc(deadline)}</span></div></div>"""
+
+    if player:
+        n, pts = player_stats(player["id"])
+        body += f"""<div class="card center"><div class="muted">你好，{esc(player['name'])}</div>
+        <div class="big" style="font-size:34px">{n} 个蛋 · {pts} 分</div>
+        <div class="muted">找到藏起来的二维码，扫一扫即可捡蛋</div>
+        <a class="btn gray" href="/logout">退出登录</a></div>"""
+    else:
+        body += """<div class="card"><h2>登录</h2>
+        <form method="post" action="/login">
+        <input name="student_id" placeholder="学号" required inputmode="numeric">
+        <input name="name" placeholder="姓名（首次登录填写，之后可不填）">
+        <button class="btn">登录 / 注册</button></form>
+        <div class="muted">首次用学号+姓名自动注册，之后只填学号即可。</div></div>"""
+
+    medals = ["🥇", "🥈", "🥉"]
+    if board:
+        rows = ""
+        for i, r in enumerate(board):
+            top = f" top{i + 1}" if i < 3 else ""
+            me = " me" if player and r["id"] == player["id"] else ""
+            medal = medals[i] if i < 3 else ""
+            rows += (f'<div class="rank-row{top}{me}"><div class="rank-no">{i + 1}</div>'
+                     f'<div class="rank-name">{esc(r["name"])}'
+                     f'<span style="display:none">{medal}</span></div>'
+                     f'<div class="rank-meta">{r["eggs"]} 个蛋</div>'
+                     f'<div class="rank-pts">{r["pts"]}<small> 分</small></div></div>')
+        board_html = rows
+    else:
+        board_html = '<div class="muted">还没有人捡到蛋，快去找第一个。</div>'
+    body += (f'<div class="card" id="board"><h2>排行榜</h2>'
+             f'{board_html}</div>')
+
+    feed_html = ""
+    for f in feed:
+        tier = TIERS[f["tier"]]
+        crit = ' <span class="badge">暴击双倍</span>' if f["crit"] else ""
+        feed_html += (f"<div>{esc(f['name'])} 捡到了{tier['name']} "
+                      f"+{f['points_awarded']}分{crit} "
+                      f"<span class='muted'>{esc(f['created_at'][5:16])}</span></div>")
+    body += (f'<div class="card"><h2>实时动态</h2><div class="feed">'
+             f'{feed_html or "暂无动态"}</div></div>')
+    return page("元旦捡金蛋", body, player)
+
+
+@app.route("/login", methods=["POST"])
+def login():
+    student_id = request.form.get("student_id", "").strip()
+    name = request.form.get("name", "").strip()
+    if not student_id:
+        return page("登录", '<div class="card center">请填写学号。<a href="/">返回</a></div>')
+    conn = db()
+    player = conn.execute("SELECT * FROM players WHERE student_id=?",
+                          (student_id,)).fetchone()
+    if player is None:
+        if not name:
+            return page("登录", '<div class="card center">第一次来请把姓名也填上哦。'
+                                '<a href="/">返回</a></div>')
+        cur = conn.execute(
+            "INSERT INTO players(student_id,name,created_at) VALUES(?,?,?)",
+            (student_id, name, now_str()))
+        conn.commit()
+        pid = cur.lastrowid
+    else:
+        pid = player["id"]
+    session["player_id"] = pid
+    nxt = session.pop("next_url", None)
+    return redirect(nxt or url_for("index"))
+
+
+@app.route("/logout")
+def logout():
+    session.pop("player_id", None)
+    return redirect(url_for("index"))
+
+
+@app.route("/egg/<token>")
+def claim_egg(token):
+    egg_id = parse_token(token)
+    if egg_id is None:
+        abort(404)
+    conn = db()
+    egg = conn.execute("SELECT * FROM eggs WHERE id=?", (egg_id,)).fetchone()
+    if egg is None:
+        abort(404)
+    tier = TIERS[egg["tier"]]
+    player = current_player()
+    if not player:
+        session["next_url"] = request.path
+        body = f"""<div class="eyebrow" style="margin-top:30px">You Found An Egg</div>
+        <h1>发现一个{tier['name']}</h1><div class="hairline"></div>
+        <div class="card center"><div class="egg-stage pop"><div class="halo"></div>{egg_svg(egg["tier"])}</div>
+        <p class="muted">登录后即可捡走 · {tier['points']} 分</p>
+        <form method="post" action="/login">
+        <input name="student_id" placeholder="学号" required inputmode="numeric">
+        <input name="name" placeholder="姓名（首次登录填写）">
+        <button class="btn">登录并捡蛋</button></form></div>"""
+        return page("捡金蛋", body)
+
+    # 活动开关与截止
+    deadline = get_setting("deadline", DEFAULT_DEADLINE)
+    if get_setting("activity_open", "1") != "1" or now_str()[:16] > deadline:
+        return page("捡金蛋", f"""<div class="eyebrow" style="margin-top:30px">New Year Egg Hunt</div>
+            <h1>元旦捡金蛋</h1><div class="hairline"></div><div class="card center">
+            <p>活动尚未开始或已经截止。</p>
+            <a class="btn" href="/">看排行榜</a></div>""", player)
+
+    # 领取逻辑（事务内判断，防并发超抢）
+    msg = None
+    success = False
+    crit = False
+    awarded = 0
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        egg = conn.execute("SELECT * FROM eggs WHERE id=?", (egg_id,)).fetchone()
+        already = conn.execute(
+            "SELECT 1 FROM claims WHERE player_id=? AND egg_id=?",
+            (player["id"], egg_id)).fetchone()
+        daily_limit = int(get_setting("daily_limit", str(DEFAULT_DAILY_LIMIT)))
+        today_n = conn.execute(
+            "SELECT COUNT(*) AS n FROM claims WHERE player_id=? AND date(created_at)=date('now','localtime')",
+            (player["id"],)).fetchone()["n"]
+        if already:
+            msg = "这个蛋你已经捡过啦，去找下一个吧！"
+        elif egg["claimed"] >= egg["quota"]:
+            msg = "来晚一步，这个蛋的名额已经被抢完啦！"
+        elif today_n >= daily_limit:
+            msg = f"今天已经捡了 {today_n} 个，达到每日上限（{daily_limit} 个），明天再来！"
+        else:
+            crit = random.random() < CRIT_RATE
+            awarded = egg["points"] * (2 if crit else 1)
+            conn.execute(
+                "INSERT INTO claims(player_id,egg_id,points_awarded,crit,created_at) "
+                "VALUES(?,?,?,?,?)",
+                (player["id"], egg_id, awarded, 1 if crit else 0, now_str()))
+            conn.execute("UPDATE eggs SET claimed=claimed+1 WHERE id=?", (egg_id,))
+            success = True
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+    egg = conn.execute("SELECT * FROM eggs WHERE id=?", (egg_id,)).fetchone()
+    remaining = egg["quota"] - egg["claimed"]
+    n, pts = player_stats(player["id"])
+
+    if success:
+        pct = round(remaining / egg["quota"] * 100) if egg["quota"] else 0
+        if crit:
+            crit_html = '<div class="crit-banner">暴击 · 双倍积分</div>'
+            title = f"暴击捡到{tier['name']}"
+            stage_cls = "egg-stage crit pop"
+            confetti = confetti_html(70)
+        else:
+            crit_html = ""
+            title = f"捡到{tier['name']}"
+            stage_cls = "egg-stage pop"
+            confetti = confetti_html(40)
+        body = f"""{confetti}<div class="eyebrow" style="margin-top:30px">Egg Collected</div>
+        <h1>{title}</h1><div class="hairline"></div>
+        <div class="card center"><div class="{stage_cls}"><div class="halo"></div>{egg_svg(egg["tier"], cracked=True)}</div>
+        {crit_html}<div class="score-pop">+{awarded} 分</div>
+        <div class="remain-bar"><i style="width:{pct}%"></i></div>
+        <p class="muted">这个蛋还剩 {remaining}/{egg['quota']} 个名额</p>
+        <p>你现在共 {n} 个蛋 · {pts} 分</p>
+        <a class="btn" href="/">看排行榜</a><a class="btn gray" href="/me">我的战绩</a></div>"""
+    else:
+        body = f"""<div class="eyebrow" style="margin-top:30px">New Year Egg Hunt</div>
+        <h1>元旦捡金蛋</h1><div class="hairline"></div><div class="card center">
+        <div style="width:96px;margin:2px auto;opacity:.55;filter:grayscale(.5)">{egg_svg(egg["tier"])}</div><p>{esc(msg)}</p>
+        <p class="muted">这个蛋还剩 {remaining}/{egg['quota']} 个名额</p>
+        <a class="btn" href="/">看排行榜</a></div>"""
+    return page("捡金蛋", body, player)
+
+
+@app.route("/me")
+def me():
+    player = current_player()
+    if not player:
+        return redirect(url_for("index"))
+    board = leaderboard()
+    rank = next((i + 1 for i, r in enumerate(board) if r["id"] == player["id"]), "-")
+    n, pts = player_stats(player["id"])
+    gap_html = ""
+    if isinstance(rank, int) and rank > 1:
+        above = board[rank - 2]
+        gap_html = f"<p>离上一名（{esc(above['name'])}）还差 {above['pts'] - pts} 分，加油！</p>"
+    elif rank == 1 and board:
+        gap_html = "<p>你现在是第一名，守住它。</p>"
+    claims = db().execute(
+        """SELECT e.tier, e.code_no, c.points_awarded, c.crit, c.created_at
+           FROM claims c JOIN eggs e ON e.id=c.egg_id
+           WHERE c.player_id=? ORDER BY c.id DESC""", (player["id"],)).fetchall()
+    rows = "".join(
+        f"<tr><td>{TIERS[c['tier']]['name']}</td>"
+        f"<td>+{c['points_awarded']}分{' · 暴击' if c['crit'] else ''}</td>"
+        f"<td class='muted'>{esc(c['created_at'][5:16])}</td></tr>" for c in claims)
+    body = f"""<div class="eyebrow" style="margin-top:30px">My Collection</div>
+    <h1>我的战绩</h1><div class="hairline"></div><div class="card center">
+    <div style="width:84px;margin:0 auto">{egg_svg('gold')}</div>
+    <div class="big">{pts} 分</div><p>{esc(player['name'])} · 共 {n} 个蛋 · 第 {rank} 名</p>
+    {gap_html}</div>
+    <div class="card"><h2>我捡到的蛋</h2><table>{rows or '<tr><td class=muted>还没捡到蛋，快去找二维码！</td></tr>'}</table></div>"""
+    return page("我的战绩", body, player)
+
+
+# ---------------- 管理后台 ----------------
+def admin_required():
+    return session.get("is_admin") is True
+
+
+@app.route("/admin", methods=["GET", "POST"])
+def admin():
+    if request.method == "POST":
+        if hmac.compare_digest(request.form.get("password", ""), ADMIN_PASSWORD):
+            session["is_admin"] = True
+            return redirect(url_for("admin"))
+        return page("管理后台", '<div class="card center">口令不对。<a href="/admin">重试</a></div>')
+    if not admin_required():
+        return page("管理后台", """<h1>管理后台</h1><div class="card">
+            <form method="post"><input type="password" name="password" placeholder="管理员口令">
+            <button class="btn">进入</button></form></div>""")
+
+    conn = db()
+    total_eggs = conn.execute("SELECT COUNT(*) n FROM eggs").fetchone()["n"]
+    total_quota = conn.execute("SELECT COALESCE(SUM(quota),0) n FROM eggs").fetchone()["n"]
+    total_claimed = conn.execute("SELECT COUNT(*) n FROM claims").fetchone()["n"]
+    eggs = conn.execute("SELECT * FROM eggs ORDER BY id").fetchall()
+    board = leaderboard()
+    is_open = get_setting("activity_open", "1") == "1"
+    deadline = get_setting("deadline", DEFAULT_DEADLINE)
+    daily_limit = get_setting("daily_limit", str(DEFAULT_DAILY_LIMIT))
+
+    egg_rows = ""
+    for e in eggs:
+        egg_rows += (f"<tr><td>{esc(e['code_no'])}</td><td>{TIERS[e['tier']]['name']}</td>"
+                     f"<td>{e['claimed']}/{e['quota']}（剩{e['quota']-e['claimed']}）</td>"
+                     f"<td>{esc(e['note'])}</td>"
+                     f"""<td><form method="post" action="/admin/reset_egg" style="display:inline">
+                     <input type="hidden" name="egg_id" value="{e['id']}">
+                     <button>重置</button></form></td></tr>""")
+    board_rows = ""
+    for i, r in enumerate(board):
+        board_rows += (f"<tr><td>{i+1}</td><td>{esc(r['name'])}（{esc(r['student_id'])}）</td>"
+                       f"<td>{r['eggs']} 个</td><td>{r['pts']} 分</td>"
+                       f"""<td><form method="post" action="/admin/clear_player" style="display:inline">
+                       <input type="hidden" name="player_id" value="{r['id']}">
+                       <button>清零</button></form></td></tr>""")
+
+    body = f"""<h1>管理后台</h1>
+    <div class="card"><h2>统计看板</h2>
+    <p>二维码（蛋窝）共 <b>{total_eggs}</b> 个 · 总名额 <b>{total_quota}</b> ·
+    已被捡 <b>{total_claimed}</b> · 还剩 <b>{total_quota-total_claimed}</b></p>
+    <p>活动状态：{'进行中' if is_open else '已关闭'} · 截止 {esc(deadline)} ·
+    每人每天上限 {esc(daily_limit)} 个</p>
+    <a class="btn" href="/admin/print">导出可打印二维码页</a></div>
+
+    <div class="card"><h2>批量生成金蛋</h2>
+    <form method="post" action="/admin/generate">
+    <label>数量<input name="count" type="number" value="10" min="1" max="500"></label>
+    <label>等级<select name="tier">
+      <option value="normal">普通蛋（1分）</option>
+      <option value="silver">银蛋（3分）</option>
+      <option value="gold">金蛋（5分）</option></select></label>
+    <label>每码名额<input name="quota" type="number" value="{DEFAULT_QUOTA}" min="1" max="1000"></label>
+    <label>备注（如藏匿地点）<input name="note" placeholder="可选"></label>
+    <button class="btn">生成</button></form></div>
+
+    <div class="card"><h2>活动设置</h2>
+    <form method="post" action="/admin/settings">
+    <label>活动开关<select name="activity_open">
+      <option value="1" {'selected' if is_open else ''}>开放</option>
+      <option value="0" {'selected' if not is_open else ''}>关闭</option></select></label>
+    <label>截止时间（YYYY-MM-DD HH:MM）<input name="deadline" value="{esc(deadline)}"></label>
+    <label>每人每天上限<input name="daily_limit" type="number" value="{esc(daily_limit)}" min="1"></label>
+    <button class="btn">保存设置</button></form></div>
+
+    <div class="card"><h2>全部金蛋</h2><table>
+    <tr><th>编号</th><th>等级</th><th>已捡/名额</th><th>备注</th><th></th></tr>
+    {egg_rows or '<tr><td colspan="5" class="muted">还没有生成金蛋</td></tr>'}</table></div>
+
+    <div class="card"><h2>玩家排名</h2><table>
+    <tr><th>#</th><th>玩家</th><th>蛋数</th><th>总分</th><th></th></tr>
+    {board_rows or '<tr><td colspan="5" class="muted">暂无玩家</td></tr>'}</table></div>"""
+    return page("管理后台", body)
+
+
+@app.route("/admin/generate", methods=["POST"])
+def admin_generate():
+    if not admin_required():
+        abort(403)
+    count = max(1, min(500, int(request.form.get("count", 10))))
+    tier = request.form.get("tier", "normal")
+    if tier not in TIERS:
+        tier = "normal"
+    quota = max(1, int(request.form.get("quota", DEFAULT_QUOTA)))
+    note = request.form.get("note", "").strip()
+    conn = db()
+    start = conn.execute("SELECT COUNT(*) n FROM eggs").fetchone()["n"]
+    for i in range(count):
+        code_no = f"EGG-{start + i + 1:03d}"
+        # 编号冲突时往后顺延
+        while conn.execute("SELECT 1 FROM eggs WHERE code_no=?", (code_no,)).fetchone():
+            start += 1
+            code_no = f"EGG-{start + i + 1:03d}"
+        conn.execute(
+            "INSERT INTO eggs(code_no,tier,points,quota,note,created_at) VALUES(?,?,?,?,?,?)",
+            (code_no, tier, TIERS[tier]["points"], quota, note, now_str()))
+    conn.commit()
+    return redirect(url_for("admin"))
+
+
+@app.route("/admin/print")
+def admin_print():
+    if not admin_required():
+        abort(403)
+    eggs = db().execute("SELECT * FROM eggs ORDER BY id").fetchall()
+    cards = ""
+    for e in eggs:
+        url = egg_url(e["id"])
+        cards += f"""<div class="qr"><img src="{qr_data_uri(url)}">
+        <div class="no">{esc(e['code_no'])}</div>
+        <div class="tip">扫码捡蛋</div></div>"""
+    return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+    <title>打印二维码</title><style>
+    body{{font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;margin:10mm;color:#2a1408}}
+    .grid{{display:grid;grid-template-columns:repeat(4,1fr);gap:6mm}}
+    .qr{{border:1px solid #c9a45c;border-radius:3mm;background:#fff;text-align:center;
+    padding:5mm 2mm 4mm;break-inside:avoid}}
+    .qr::before{{content:'NEW YEAR EGG HUNT';display:block;font-size:7.5pt;font-weight:600;
+    color:#a8843f;letter-spacing:2.5px;margin-bottom:2.5mm}}
+    .qr img{{width:31mm;height:31mm;background:#fff}}
+    .no{{font-weight:600;font-size:11pt;letter-spacing:1px;margin-top:1.5mm}}
+    .tip{{font-size:9pt;color:#8a6d35;letter-spacing:3px;margin-top:.5mm}}
+    @media print{{.noprint{{display:none}}}}
+    </style></head><body>
+    <p class="noprint">共 {len(eggs)} 个二维码。按 Ctrl+P 打印，沿边框裁剪后张贴。
+    注意：二维码链接用的是当前访问地址（{esc(BASE_URL or request.host_url.rstrip('/'))}），
+    请确认这就是同学们手机能打开的地址再打印！</p>
+    <div class="grid">{cards}</div></body></html>"""
+
+
+@app.route("/admin/reset_egg", methods=["POST"])
+def admin_reset_egg():
+    if not admin_required():
+        abort(403)
+    egg_id = int(request.form["egg_id"])
+    conn = db()
+    conn.execute("DELETE FROM claims WHERE egg_id=?", (egg_id,))
+    conn.execute("UPDATE eggs SET claimed=0 WHERE id=?", (egg_id,))
+    conn.commit()
+    return redirect(url_for("admin"))
+
+
+@app.route("/admin/clear_player", methods=["POST"])
+def admin_clear_player():
+    if not admin_required():
+        abort(403)
+    player_id = int(request.form["player_id"])
+    conn = db()
+    # 先把该玩家占用的名额还回去
+    conn.execute(
+        "UPDATE eggs SET claimed=claimed-1 WHERE id IN "
+        "(SELECT egg_id FROM claims WHERE player_id=?)", (player_id,))
+    conn.execute("DELETE FROM claims WHERE player_id=?", (player_id,))
+    conn.commit()
+    return redirect(url_for("admin"))
+
+
+@app.route("/admin/settings", methods=["POST"])
+def admin_settings():
+    if not admin_required():
+        abort(403)
+    set_setting("activity_open", request.form.get("activity_open", "1"))
+    set_setting("deadline", request.form.get("deadline", DEFAULT_DEADLINE).strip())
+    set_setting("daily_limit", request.form.get("daily_limit", str(DEFAULT_DAILY_LIMIT)).strip())
+    return redirect(url_for("admin"))
+
+
+init_db()
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=PORT)
