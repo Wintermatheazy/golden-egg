@@ -16,9 +16,10 @@ import os
 import random
 import sqlite3
 import base64
+import zipfile
 from datetime import datetime, date
 
-from flask import Flask, request, session, redirect, url_for, abort, g
+from flask import Flask, request, session, redirect, url_for, abort, g, Response
 
 try:
     import qrcode
@@ -212,6 +213,33 @@ def qr_data_uri(text: str) -> str:
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def egg_zone_name(egg) -> str:
+    """蛋的区域显示名：新区域用全名，旧区域/未指定归入位置保密。"""
+    if egg["zone"] in ZONE_NAMES:
+        return ZONE_NAMES[egg["zone"]]
+    if egg["zone"] in LEGACY_ZONE_NAMES:
+        return f"位置保密/其他（旧区域：{LEGACY_ZONE_NAMES[egg['zone']]}）"
+    return "未指定（位置保密）"
+
+
+def eggs_for_export(zone_param):
+    """按导出筛选取蛋：all=全部，none=未指定/旧区域，其余为区域 key。
+    返回 (eggs, 显示名)。不认识的 zone 按全部处理。"""
+    conn = db()
+    if zone_param in ZONE_NAMES:
+        eggs = conn.execute("SELECT * FROM eggs WHERE zone=? ORDER BY id",
+                            (zone_param,)).fetchall()
+        return eggs, ZONE_NAMES[zone_param]
+    if zone_param == "none":
+        keys = ",".join("?" * len(ZONE_NAMES))
+        eggs = conn.execute(
+            f"SELECT * FROM eggs WHERE zone NOT IN ({keys}) ORDER BY id",
+            tuple(ZONE_NAMES)).fetchall()
+        return eggs, "未指定（位置保密）"
+    eggs = conn.execute("SELECT * FROM eggs ORDER BY id").fetchall()
+    return eggs, "全部区域"
 
 
 # ---------------- 工具 ----------------
@@ -1124,9 +1152,9 @@ def admin():
 
     egg_rows = ""
     for e in eggs:
-        zone_name = ZONE_NAMES.get(e["zone"]) or (
-            f"位置保密/其他（旧区域：{LEGACY_ZONE_NAMES[e['zone']]}）"
-            if e["zone"] in LEGACY_ZONE_NAMES else "未指定")
+        zone_name = egg_zone_name(e)
+        if zone_name == "未指定（位置保密）":
+            zone_name = "未指定"
         pin_note = (f"<br><span class=\"muted\">已钉点 {e['x']:.0f}%,{e['y']:.0f}%</span>"
                     if e["x"] is not None else "")
         egg_rows += (f"<tr><td>{esc(e['code_no'])}</td><td>{TIERS[e['tier']]['name']}</td>"
@@ -1136,14 +1164,22 @@ def admin():
                      f"""<td><a href="/admin/egg/{e['id']}/position">定位置</a>
                      <form method="post" action="/admin/reset_egg" style="display:inline">
                      <input type="hidden" name="egg_id" value="{e['id']}">
-                     <button>重置</button></form></td></tr>""")
+                     <button>重置</button></form>
+                     <form method="post" action="/admin/delete_egg" style="display:inline"
+                       onsubmit="return confirm('确定删除这颗金蛋吗？它的领取记录会一并删除，捡过它的玩家分数会相应减少，此操作不可恢复。')">
+                     <input type="hidden" name="egg_id" value="{e['id']}">
+                     <button style="color:#e88">删除</button></form></td></tr>""")
     board_rows = ""
     for i, r in enumerate(board):
         board_rows += (f"<tr><td>{i+1}</td><td>{esc(r['name'])}（{esc(r['student_id'])}）</td>"
                        f"<td>{r['eggs']} 个</td><td>{r['pts']} 分</td>"
                        f"""<td><form method="post" action="/admin/clear_player" style="display:inline">
                        <input type="hidden" name="player_id" value="{r['id']}">
-                       <button>清零</button></form></td></tr>""")
+                       <button>清零</button></form>
+                       <form method="post" action="/admin/delete_player" style="display:inline"
+                         onsubmit="return confirm('确定删除这个玩家吗？他的领取记录会一并删除，占用过的蛋名额会自动还回，此操作不可恢复。')">
+                       <input type="hidden" name="player_id" value="{r['id']}">
+                       <button style="color:#e88">删除</button></form></td></tr>""")
 
     body = f"""<h1>管理后台</h1>
     <div class="card"><h2>统计看板</h2>
@@ -1151,7 +1187,16 @@ def admin():
     已被捡 <b>{total_claimed}</b> · 还剩 <b>{total_quota-total_claimed}</b></p>
     <p>活动状态：{'进行中' if is_open else '已关闭'} · 截止 {esc(deadline)} ·
     每人每天上限 {esc(daily_limit)} 个</p>
-    <a class="btn" href="/admin/print">导出可打印二维码页</a></div>
+    <form method="get">
+    <label>按区域导出二维码<select name="zone">
+      <option value="all">全部区域</option>
+      {''.join(f'<option value="{z["key"]}">{z["name"]}</option>' for z in ZONES)}
+      <option value="none">未指定（位置保密）</option>
+      </select></label>
+    <button class="btn" formaction="/admin/print">导出可打印二维码页（A4）</button>
+    <button class="btn" formaction="/admin/export_zip"
+      style="background:none;border:1px solid rgba(201,164,92,.5);color:#e8cf96">
+      打包下载二维码 PNG（ZIP）</button></form></div>
 
     <div class="card"><h2>批量生成金蛋</h2>
     <form method="post" action="/admin/generate">
@@ -1266,12 +1311,13 @@ def admin_egg_position(egg_id):
 def admin_print():
     if not admin_required():
         abort(403)
-    eggs = db().execute("SELECT * FROM eggs ORDER BY id").fetchall()
+    eggs, zone_label = eggs_for_export(request.args.get("zone", "all"))
     cards = ""
     for e in eggs:
         url = egg_url(e["id"])
         cards += f"""<div class="qr"><img src="{qr_data_uri(url)}">
         <div class="no">{esc(e['code_no'])}</div>
+        <div class="zone">{esc(egg_zone_name(e))}</div>
         <div class="tip">扫码捡蛋</div></div>"""
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
     <title>打印二维码</title><style>
@@ -1283,13 +1329,74 @@ def admin_print():
     color:#a8843f;letter-spacing:2.5px;margin-bottom:2.5mm}}
     .qr img{{width:31mm;height:31mm;background:#fff}}
     .no{{font-weight:600;font-size:11pt;letter-spacing:1px;margin-top:1.5mm}}
+    .zone{{font-size:9pt;color:#6b4e1e;margin-top:.5mm}}
     .tip{{font-size:9pt;color:#8a6d35;letter-spacing:3px;margin-top:.5mm}}
     @media print{{.noprint{{display:none}}}}
     </style></head><body>
-    <p class="noprint">共 {len(eggs)} 个二维码。按 Ctrl+P 打印，沿边框裁剪后张贴。
+    <p class="noprint">【{esc(zone_label)}】共 {len(eggs)} 个二维码。按 Ctrl+P 打印，沿边框裁剪后张贴。
     注意：二维码链接用的是当前访问地址（{esc(BASE_URL or request.host_url.rstrip('/'))}），
     请确认这就是同学们手机能打开的地址再打印！</p>
     <div class="grid">{cards}</div></body></html>"""
+
+
+@app.route("/admin/export_zip")
+def admin_export_zip():
+    if not admin_required():
+        abort(403)
+    if qrcode is None:
+        abort(500)
+    eggs, zone_label = eggs_for_export(request.args.get("zone", "all"))
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for e in eggs:
+            img = qrcode.make(egg_url(e["id"]))
+            png = io.BytesIO()
+            img.save(png, format="PNG")
+            zone_name = egg_zone_name(e).replace("/", "-")
+            zf.writestr(f"{e['code_no']}_{zone_name}.png", png.getvalue())
+    filename = f"golden-egg-{zone_label.replace('/', '-')}.zip"
+    return Response(buf.getvalue(), mimetype="application/zip", headers={
+        "Content-Disposition": f"attachment; filename*=UTF-8''"
+        + "".join(c if ord(c) < 128 else f"%{b:02X}"
+                  for c in filename for b in c.encode("utf-8")),
+    })
+
+
+@app.route("/admin/delete_egg", methods=["POST"])
+def admin_delete_egg():
+    if not admin_required():
+        abort(403)
+    egg_id = int(request.form["egg_id"])
+    conn = db()
+    try:
+        # 分数/蛋数由 claims 实时统计，删领取记录即自动扣分
+        conn.execute("DELETE FROM claims WHERE egg_id=?", (egg_id,))
+        conn.execute("DELETE FROM eggs WHERE id=?", (egg_id,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return redirect(url_for("admin"))
+
+
+@app.route("/admin/delete_player", methods=["POST"])
+def admin_delete_player():
+    if not admin_required():
+        abort(403)
+    player_id = int(request.form["player_id"])
+    conn = db()
+    try:
+        # 先把该玩家占用的名额还回去（同蛋每人至多领一次，逐蛋 -1）
+        conn.execute(
+            "UPDATE eggs SET claimed=claimed-1 WHERE id IN "
+            "(SELECT egg_id FROM claims WHERE player_id=?)", (player_id,))
+        conn.execute("DELETE FROM claims WHERE player_id=?", (player_id,))
+        conn.execute("DELETE FROM players WHERE id=?", (player_id,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return redirect(url_for("admin"))
 
 
 @app.route("/admin/reset_egg", methods=["POST"])
