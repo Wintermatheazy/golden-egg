@@ -27,6 +27,11 @@ try:
 except ImportError:  # pragma: no cover
     qrcode = None
 
+try:
+    import docx as _docx
+except ImportError:  # pragma: no cover
+    _docx = None
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "golden_egg.db")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "egg2027")
@@ -1242,6 +1247,9 @@ def admin():
       <option value="none">未指定（位置保密）</option>
       </select></label>
     <button class="btn" formaction="/admin/print">导出可打印二维码页（A4）</button>
+    <button class="btn" formaction="/admin/export_docx"
+      style="background:none;border:1px solid rgba(201,164,92,.5);color:#e8cf96">
+      导出 Word 打印包（每页8个）</button>
     <button class="btn" formaction="/admin/export_zip"
       style="background:none;border:1px solid rgba(201,164,92,.5);color:#e8cf96">
       打包下载二维码 PNG（ZIP）</button></form></div>
@@ -1423,6 +1431,133 @@ def admin_export_zip():
         + "".join(c if ord(c) < 128 else f"%{b:02X}"
                   for c in filename for b in c.encode("utf-8")),
     })
+
+
+def _docx_set_font(run, size_pt, bold=False, color=None):
+    from docx.shared import Pt, RGBColor
+    from docx.oxml.ns import qn
+    run.font.name = "Microsoft YaHei"
+    run.font.size = Pt(size_pt)
+    run.font.bold = bold
+    if color:
+        run.font.color.rgb = RGBColor.from_string(color)
+    rpr = run._element.get_or_add_rPr()
+    rfonts = rpr.find(qn("w:rFonts"))
+    if rfonts is not None:
+        rfonts.set(qn("w:eastAsia"), "Microsoft YaHei")
+
+
+def build_egg_docx(eggs, zone_label) -> bytes:
+    """生成 Word 打印包：A4 纵向，每页 8 个二维码（2列×4行），
+    每格标注编号/等级/区域/线索/藏放位置（备注），方便管理员藏蛋时对照。"""
+    from docx import Document
+    from docx.shared import Cm
+    from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK
+    from docx.enum.table import WD_TABLE_ALIGNMENT
+    from docx.oxml.ns import qn
+    from docx.oxml import OxmlElement
+
+    doc = Document()
+    section = doc.sections[0]
+    section.page_width = Cm(21.0)
+    section.page_height = Cm(29.7)
+    section.top_margin = Cm(1.0)
+    section.bottom_margin = Cm(1.0)
+    section.left_margin = Cm(1.0)
+    section.right_margin = Cm(1.0)
+
+    per_page = 8
+    pages = [eggs[i:i + per_page] for i in range(0, len(eggs), per_page)] or [[]]
+    for page_no, page_eggs in enumerate(pages, 1):
+        title = doc.add_paragraph()
+        if page_no > 1:
+            title.paragraph_format.page_break_before = True
+        title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        title.paragraph_format.space_after = Cm(0.3)
+        _docx_set_font(
+            title.add_run(f"元旦捡金蛋 · {zone_label} · 第 {page_no}/{len(pages)} 页"
+                          f"（共 {len(eggs)} 个）"), 14, bold=True, color="7A1F1F")
+
+        if not page_eggs:
+            p = doc.add_paragraph()
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            _docx_set_font(p.add_run("该区域暂无金蛋"), 12, color="666666")
+            break
+
+        table = doc.add_table(rows=4, cols=2)
+        table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        table.autofit = False
+        # 表格边框（裁剪参考线）
+        tbl_pr = table._tbl.tblPr
+        borders = OxmlElement("w:tblBorders")
+        for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
+            el = OxmlElement(f"w:{edge}")
+            el.set(qn("w:val"), "single")
+            el.set(qn("w:sz"), "6")
+            el.set(qn("w:color"), "C9A45C")
+            borders.append(el)
+        tbl_pr.append(borders)
+
+        for idx in range(per_page):
+            cell = table.cell(idx // 2, idx % 2)
+            cell.width = Cm(9.5)
+            if idx >= len(page_eggs):
+                continue
+            e = page_eggs[idx]
+            # 二维码
+            img = qrcode.make(egg_url(e["id"]))
+            png = io.BytesIO()
+            img.save(png, format="PNG")
+            png.seek(0)
+            p = cell.paragraphs[0]
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p.paragraph_format.space_before = Cm(0.1)
+            p.paragraph_format.line_spacing = 1.0
+            p.paragraph_format.space_after = Cm(0.1)
+            p.add_run().add_picture(png, width=Cm(3.9), height=Cm(3.9))
+            # 编号 + 等级
+            p = cell.add_paragraph()
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p.paragraph_format.space_after = Cm(0.05)
+            _docx_set_font(p.add_run(f"{e['code_no']} · {TIERS[e['tier']]['name']}"),
+                           12, bold=True)
+            # 区域 / 线索 / 藏放位置
+            lines = [f"区域：{egg_zone_name(e)}"]
+            if e["clue"]:
+                lines.append(f"线索：{e['clue']}")
+            lines.append(f"藏放位置：{e['note']}" if e["note"]
+                         else "藏放位置：（未填写备注）")
+            for line in lines:
+                p = cell.add_paragraph()
+                p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                p.paragraph_format.space_after = Cm(0.05)
+                _docx_set_font(p.add_run(line), 10,
+                               bold=line.startswith("藏放位置"),
+                               color="7A1F1F" if line.startswith("藏放位置") else None)
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+@app.route("/admin/export_docx")
+def admin_export_docx():
+    if not admin_required():
+        abort(403)
+    if qrcode is None or _docx is None:
+        abort(500)
+    eggs, zone_label = eggs_for_export(request.args.get("zone", "all"))
+    data = build_egg_docx(eggs, zone_label)
+    filename = f"golden-egg-{zone_label.replace('/', '-')}.docx"
+    return Response(
+        data,
+        mimetype="application/vnd.openxmlformats-officedocument"
+                 ".wordprocessingml.document",
+        headers={
+            "Content-Disposition": "attachment; filename*=UTF-8''"
+            + "".join(c if ord(c) < 128 else f"%{b:02X}"
+                      for c in filename for b in c.encode("utf-8")),
+        })
 
 
 @app.route("/admin/delete_egg", methods=["POST"])
