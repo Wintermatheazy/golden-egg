@@ -42,28 +42,33 @@ DEFAULT_QUOTA = 20        # 每码领取名额
 DEFAULT_DAILY_LIMIT = 5   # 每人每天上限
 DEFAULT_DEADLINE = "2026-12-30 23:59"
 
-# 校园区域（示意地图用，坐标为 SVG viewBox 0 0 460 760 内的位置）
-# 布局按高德地图实看的墨轩湖校区相对位置：南北长、东西窄，上北下南；
-# 北临科创大道、东临墨轩湖大道、西侧学府路；墨轩湖南北两片居中偏南。
-# shape: rect(x,y,w,h) / ellipse(cx,cy,rx,ry)；marker 为金蛋标记中心点；
+# 校园区域（地图页用，坐标为 SVG viewBox 0 0 520 600 内的位置）
+# 轮廓照用户提供的高德卫星截图描（上北下南，比例约正方形略高）：
+# 北临科创大道、东临墨轩湖大道、西侧学府路；墨轩湖北片上窄下宽、东岸较直，
+# 南片更大、东北岸弯曲，两片之间东西向道路；教学楼群在北片湖东岸，
+# 图书馆在其南，宿舍分湖西一排与东侧成排，综合馆+田径场在东南角。
+# shape: poly(多边形点串) / ellipse(cx,cy,rx,ry)；marker 为金蛋标记中心点；
 # map_name 为地图上显示的简称（缺省用 name），fs 为地图字号（缺省 13.5）。
 # 顺序即后台下拉与区域面板的顺序。
 ZONES = [
-    {"key": "north_gate",   "name": "北门",           "shape": "rect",    "geo": (188, 50, 84, 38),   "marker": (230, 72)},
-    {"key": "admin_bldg",   "name": "行政办公楼",     "shape": "rect",    "geo": (52, 98, 140, 54),   "marker": (122, 125)},
-    {"key": "jingwei",      "name": "经纬楼",         "shape": "rect",    "geo": (268, 98, 140, 54),  "marker": (338, 125)},
-    {"key": "minxue",       "name": "敏学楼",         "shape": "rect",    "geo": (216, 168, 92, 56),  "marker": (262, 196)},
-    {"key": "boxue",        "name": "博学楼",         "shape": "rect",    "geo": (316, 168, 92, 56),  "marker": (362, 196)},
-    {"key": "library",      "name": "图书馆",         "shape": "rect",    "geo": (216, 302, 92, 54),  "marker": (262, 329)},
-    {"key": "canteen1",     "name": "1号食堂",        "shape": "rect",    "geo": (316, 238, 92, 50),  "marker": (362, 263)},
-    {"key": "canteen2",     "name": "2号食堂",        "shape": "rect",    "geo": (52, 168, 128, 52),   "marker": (116, 194)},
-    {"key": "dorm_west",    "name": "宿舍区（西片）", "map_name": "宿舍西片", "shape": "rect", "geo": (46, 272, 48, 150), "marker": (70, 347), "fs": 12, "sub_short": True},
-    {"key": "dorm_east",    "name": "宿舍区（东片）", "map_name": "宿舍东片", "shape": "rect", "geo": (316, 302, 92, 82), "marker": (362, 343)},
-    {"key": "basketball",   "name": "篮球场",         "shape": "rect",    "geo": (316, 396, 92, 54),  "marker": (362, 423)},
-    {"key": "gym",          "name": "一号综合馆",     "map_name": "综合馆", "shape": "rect", "geo": (306, 478, 52, 96), "marker": (332, 526), "fs": 12, "sub_short": True},
-    {"key": "field",        "name": "田径场",         "shape": "ellipse", "geo": (390, 526, 34, 58),  "marker": (390, 526), "sub_short": True},
-    {"key": "lake",         "name": "墨轩湖边",       "shape": "ellipse", "geo": (190, 545, 112, 140), "marker": (190, 545)},
-    {"key": "shuangchuang", "name": "双创楼",         "shape": "rect",    "geo": (216, 238, 92, 50),  "marker": (262, 263)},
+    {"key": "north_gate",   "name": "北门",           "shape": "poly", "geo": "328,32 376,32 376,60 328,60", "marker": (352, 46)},
+    {"key": "admin_bldg",   "name": "行政办公楼",     "shape": "poly", "geo": "236,60 294,60 294,130 236,130", "marker": (265, 96)},
+    {"key": "jingwei",      "name": "经纬楼",         "shape": "poly", "geo": "368,58 472,58 472,150 368,150", "marker": (420, 102)},
+    {"key": "minxue",       "name": "敏学楼",         "shape": "poly", "geo": "226,230 284,230 284,308 226,308", "marker": (255, 270)},
+    {"key": "boxue",        "name": "博学楼",         "shape": "poly", "geo": "304,230 358,230 358,308 304,308", "marker": (331, 270)},
+    {"key": "library",      "name": "图书馆",         "shape": "poly", "geo": "280,336 340,336 340,426 280,426", "marker": (310, 382)},
+    {"key": "canteen1",     "name": "1号食堂",        "shape": "poly", "geo": "464,174 508,174 508,226 464,226", "marker": (484, 201), "fs": 10.5, "sub_short": True},
+    {"key": "canteen2",     "name": "2号食堂",        "shape": "poly", "geo": "50,148 120,148 120,198 50,198", "marker": (85, 174)},
+    {"key": "dorm_west",    "name": "宿舍区（西片）", "map_name": "宿舍西片", "shape": "poly", "geo": "32,256 66,256 66,482 32,482", "marker": (49, 370), "fs": 11, "sub_short": True},
+    {"key": "dorm_east",    "name": "宿舍区（东片）", "map_name": "宿舍东片", "shape": "poly", "geo": "370,230 444,230 444,406 370,406", "marker": (407, 318)},
+    {"key": "basketball",   "name": "篮球场",         "shape": "poly", "geo": "370,454 464,454 464,490 370,490", "marker": (417, 473)},
+    {"key": "gym",          "name": "一号综合馆",     "map_name": "综合馆", "shape": "poly", "geo": "412,494 454,494 454,568 412,568", "marker": (433, 532), "fs": 11, "sub_short": True},
+    {"key": "field",        "name": "田径场",         "shape": "ellipse", "geo": (481, 540, 25, 52),  "marker": (481, 540), "fs": 11, "sub_short": True},
+    {"key": "lake",         "name": "墨轩湖边",       "shape": "poly",
+     "geo": "168,460 214,456 242,464 264,486 294,494 324,482 346,494 350,518 "
+            "332,542 300,558 268,584 240,598 188,598 162,570 154,528 158,490",
+     "marker": (238, 528)},
+    {"key": "shuangchuang", "name": "双创楼",         "shape": "poly", "geo": "370,162 444,162 444,216 370,216", "marker": (407, 190)},
 ]
 ZONE_NAMES = {z["key"]: z["name"] for z in ZONES}
 # 旧版本区域键（已部署数据库里可能有）：不在新列表的蛋归入“位置保密/其他”
@@ -733,61 +738,111 @@ def _zone_shape_svg(zone, state="has"):
         return (f'<ellipse class="{cls}" cx="{g[0]}" cy="{g[1]}" '
                 f'rx="{g[2]}" ry="{g[3]}" fill="{fill}" stroke="{stroke}" '
                 f'stroke-width="1.1"/>')
+    if zone["shape"] == "poly":
+        return (f'<polygon class="{cls}" points="{g}" fill="{fill}" '
+                f'stroke="{stroke}" stroke-width="1.1" stroke-linejoin="round"/>')
     return (f'<rect class="{cls}" x="{g[0]}" y="{g[1]}" width="{g[2]}" '
             f'height="{g[3]}" rx="10" fill="{fill}" stroke="{stroke}" '
             f'stroke-width="1.1"/>')
 
 
+def _bldg_bars(x, y, w, rows, gap=16, h=9):
+    """楼群里的一排排小楼（细金线描边矩形），表示成排建筑。"""
+    return "".join(
+        f'<rect x="{x}" y="{y + i * gap}" width="{w}" height="{h}" rx="2" '
+        f'fill="rgba(201,164,92,0.10)" stroke="rgba(201,164,92,0.35)" '
+        f'stroke-width="0.8"/>' for i in range(rows))
+
+
 def campus_map_svg(zone_stats):
-    """墨轩湖校区示意平面图（纯 SVG，上北下南）。
-    布局按高德实看相对位置：校区南北长东西窄，北门居中、行政楼在西、
-    经纬楼在东，教学楼群在北部偏东，2号食堂+网球场在西北，墨轩湖南北
-    两片居中偏南（北片小南片大，中间有桥），图书馆在北片湖南端东岸，
-    宿舍西片沿北片湖西岸、东片在东岸，1号食堂临东侧大道，篮球场在
-    东片宿舍以南，综合馆在东南、田径场在其正东。校外建筑不画。
-    zone_stats: key -> (蛋数, 剩余名额)"""
-    parts = ["""<svg class="campus-map" viewBox="0 0 460 760"
-    xmlns="http://www.w3.org/2000/svg" role="img" aria-label="墨轩湖校区示意图">
+    """墨轩湖校区地图（纯 SVG，上北下南），轮廓照高德卫星截图描：
+    北边科创大道、东侧墨轩湖大道、西侧学府路；墨轩湖北片上窄下宽东岸直、
+    南片更大东北岸弯，两片之间东西向道路；行政楼北侧中部、经纬楼东北、
+    教学楼群在北片湖东岸、图书馆在其南、宿舍西片沿湖西一排、东片成排、
+    篮球场群在东片以南、综合馆+红色跑道田径场在东南角、圆形广场在
+    南片湖西北岸。校外建筑不画。zone_stats: key -> (蛋数, 剩余名额)"""
+    parts = ["""<svg class="campus-map" viewBox="0 0 520 600"
+    xmlns="http://www.w3.org/2000/svg" role="img" aria-label="墨轩湖校区地图">
     <defs><radialGradient id="markerEgg" cx="38%" cy="24%" r="88%">
     <stop offset="0%" stop-color="#f9ecc8"/><stop offset="55%" stop-color="#e3c078"/>
     <stop offset="100%" stop-color="#b98d4e"/></radialGradient></defs>"""]
-    # 校区边界 + 周边道路名 + 指北针
+    # 周边道路名 + 指北针（道路骨架在湖与建筑之下先画）
     parts.append(
-        '<rect x="38" y="42" width="384" height="678" rx="18" fill="none" '
-        'stroke="rgba(201,164,92,0.35)" stroke-width="1.2"/>'
-        '<text x="110" y="30" fill="#a89a83" font-size="12" letter-spacing="3" '
+        '<text x="120" y="24" fill="#a89a83" font-size="12" letter-spacing="3" '
         'text-anchor="middle">科创大道</text>'
-        '<text x="22" y="352" fill="#a89a83" font-size="12" text-anchor="middle">'
-        '<tspan x="22">学</tspan><tspan x="22" dy="17">府</tspan>'
-        '<tspan x="22" dy="17">路</tspan></text>'
-        '<text x="440" y="336" fill="#a89a83" font-size="12" text-anchor="middle">'
-        '<tspan x="440">墨</tspan><tspan x="440" dy="17">轩</tspan>'
-        '<tspan x="440" dy="17">湖</tspan><tspan x="440" dy="17">大</tspan>'
-        '<tspan x="440" dy="17">道</tspan></text>'
+        '<text x="14" y="330" fill="#a89a83" font-size="12" text-anchor="middle">'
+        '<tspan x="14">学</tspan><tspan x="14" dy="17">府</tspan>'
+        '<tspan x="14" dy="17">路</tspan></text>'
+        '<text x="512" y="300" fill="#a89a83" font-size="12" text-anchor="middle">'
+        '<tspan x="512">墨</tspan><tspan x="512" dy="17">轩</tspan>'
+        '<tspan x="512" dy="17">湖</tspan><tspan x="512" dy="17">大</tspan>'
+        '<tspan x="512" dy="17">道</tspan></text>'
         '<g stroke="#c9a45c" fill="#c9a45c">'
-        '<line x1="402" y1="86" x2="402" y2="62" stroke-width="1.2"/>'
-        '<path d="M402 54 L397 66 L407 66 Z" stroke="none"/>'
-        '<text x="402" y="102" fill="#e6d5ae" font-size="12" stroke="none" '
+        '<line x1="496" y1="40" x2="496" y2="18" stroke-width="1.2"/>'
+        '<path d="M496 10 L491 22 L501 22 Z" stroke="none"/>'
+        '<text x="496" y="56" fill="#e6d5ae" font-size="12" stroke="none" '
         'text-anchor="middle">北</text></g>')
-    # 墨轩湖北片（南片是 lake 区域本身）+ 两片之间的桥路
+    # 道路骨架：北边大道、湖间东西路、教学/宿舍间东西路、东侧南北路、湖东岸路
+    roads = ["M6 46 L514 46", "M24 448 L466 448", "M24 220 L510 220",
+             "M462 46 L462 592", "M362 130 L362 448", "M222 130 L222 448",
+             "M72 198 L72 482"]
+    for d in roads:
+        parts.append(f'<path class="road" d="{d}" fill="none" '
+                     f'stroke="rgba(201,164,92,0.18)" stroke-width="5" '
+                     f'stroke-linecap="round"/>'
+                     f'<path class="road-line" d="{d}" fill="none" '
+                     f'stroke="rgba(216,179,106,0.35)" stroke-width="1" '
+                     f'stroke-dasharray="5 5"/>')
+    # 墨轩湖北片（南片是 lake 区域本身）：上窄下宽、东岸较直的不规则长湖
     parts.append(
-        '<ellipse cx="190" cy="300" rx="88" ry="60" '
-        'fill="rgba(96,128,150,0.22)" stroke="rgba(150,180,200,0.45)" '
-        'stroke-width="1.1"/>'
-        '<path class="road" d="M46 374 L414 374" fill="none" '
-        'stroke="rgba(201,164,92,0.2)" stroke-width="5" stroke-linecap="round"/>'
-        '<path class="road-line" d="M46 374 L414 374" fill="none" '
-        'stroke="rgba(216,179,106,0.35)" stroke-width="1" stroke-dasharray="5 5"/>')
-    # 非藏蛋地标：网球场（2号食堂以南）、圆形广场（南片湖西北岸）
+        '<polygon points="150,232 168,240 177,268 172,302 186,338 204,374 '
+        '214,408 216,440 198,448 166,446 149,418 137,384 131,346 140,310 '
+        '127,280 133,250" fill="rgba(96,128,150,0.22)" '
+        'stroke="rgba(150,180,200,0.45)" stroke-width="1.1" '
+        'stroke-linejoin="round"/>')
+    # 非藏蛋地标与楼群肌理：西北宿舍排、网球场、圆形广场、广场绿地
     parts.append(
-        '<g><rect x="52" y="230" width="88" height="30" rx="8" '
-        'fill="rgba(201,164,92,0.04)" stroke="rgba(201,164,92,0.3)" stroke-width="1"/>'
-        '<text x="96" y="249" fill="#a89a83" font-size="11.5" letter-spacing="2" '
-        'text-anchor="middle">网球场</text></g>'
-        '<g><circle cx="72" cy="455" r="25" fill="rgba(201,164,92,0.04)" '
-        'stroke="rgba(201,164,92,0.3)" stroke-width="1"/>'
-        '<text x="72" y="459" fill="#a89a83" font-size="10.5" letter-spacing="1" '
-        'text-anchor="middle">圆形广场</text></g>')
+        _bldg_bars(74, 62, 52, 4) + _bldg_bars(136, 62, 52, 4)
+        + _bldg_bars(74, 136, 52, 1) + _bldg_bars(136, 136, 52, 1)
+        # 网球场：西侧中部偏北 + 教学楼群西北一片
+        + '<g fill="rgba(176,96,80,0.16)" stroke="rgba(201,164,92,0.35)" '
+          'stroke-width="0.9"><rect x="42" y="204" width="30" height="44" rx="3"/>'
+          '<rect x="166" y="150" width="44" height="46" rx="3"/></g>'
+        + '<text x="57" y="243" fill="#a89a83" font-size="9" letter-spacing="1" '
+          'text-anchor="middle">网球场</text>'
+        # 行政楼东侧广场绿地弧线
+        + '<g fill="none" stroke="rgba(201,164,92,0.22)" stroke-width="1">'
+          '<path d="M302 148 Q306 96 344 66"/><path d="M314 148 Q322 104 356 82"/>'
+          '<circle cx="330" cy="112" r="15"/></g>'
+        # 圆形广场（南片湖西北岸）
+        + '<g><circle cx="116" cy="522" r="31" fill="rgba(201,164,92,0.04)" '
+          'stroke="rgba(201,164,92,0.32)" stroke-width="1"/>'
+          '<circle cx="116" cy="522" r="11" fill="none" '
+          'stroke="rgba(201,164,92,0.32)" stroke-width="1"/>'
+          '<path d="M116 491 L116 553 M85 522 L147 522" '
+          'stroke="rgba(201,164,92,0.22)" stroke-width="1"/>'
+          '<text x="116" y="566" fill="#a89a83" font-size="10.5" letter-spacing="1" '
+          'text-anchor="middle">圆形广场</text></g>')
+    # 楼群肌理（压在区域形状之上、标记之下）：成排小楼/跑道内场/圆形屋顶
+    texture = {
+        "admin_bldg": _bldg_bars(246, 70, 38, 3, gap=20, h=12),
+        "jingwei": _bldg_bars(380, 68, 80, 4, gap=20, h=12),
+        "minxue": _bldg_bars(234, 240, 42, 4, gap=17, h=11),
+        "boxue": _bldg_bars(312, 240, 38, 4, gap=17, h=11),
+        "library": ('<circle cx="310" cy="404" r="13" fill="rgba(201,164,92,0.10)" '
+                    'stroke="rgba(201,164,92,0.4)" stroke-width="0.9"/>'
+                    + _bldg_bars(290, 346, 40, 2, gap=18, h=11)),
+        "dorm_west": _bldg_bars(37, 264, 24, 11, gap=19, h=12),
+        "dorm_east": (_bldg_bars(378, 240, 26, 9, gap=18, h=11)
+                      + _bldg_bars(410, 240, 26, 9, gap=18, h=11)),
+        "basketball": "".join(
+            f'<rect x="{376 + i * 22}" y="458" width="18" height="28" rx="2" '
+            f'fill="rgba(176,96,80,0.16)" stroke="rgba(201,164,92,0.35)" '
+            f'stroke-width="0.8"/>' for i in range(4)),
+        "field": ('<ellipse cx="481" cy="540" rx="17" ry="42" '
+                  'fill="rgba(96,140,96,0.20)" stroke="rgba(176,96,80,0.55)" '
+                  'stroke-width="5"/>'),
+    }
     # 湖面先画，建筑压在上面，避免遮挡标记
     for zone in sorted(ZONES, key=lambda z: z["key"] != "lake"):
         n_eggs, remaining = zone_stats.get(zone["key"], (0, 0))
@@ -820,7 +875,7 @@ def campus_map_svg(zone_stats):
         parts.append(
             f'<g class="zone {state}" data-zone="{zone["key"]}" '
             f'onclick="showZone(\'{zone["key"]}\')">'
-            f'{_zone_shape_svg(zone, state)}{marker}'
+            f'{_zone_shape_svg(zone, state)}{texture.get(zone["key"], "")}{marker}'
             f'<text class="zone-name" x="{mx}" y="{name_y}" fill="#e6d5ae" '
             f'font-size="{zone.get("fs", 13.5)}" letter-spacing="2" '
             f'text-anchor="middle">{zone.get("map_name", zone["name"])}</text>'
@@ -881,7 +936,7 @@ def campus_map():
     body = f"""<div class="eyebrow" style="margin-top:30px">Campus Map</div>
     <h1>校园藏蛋地图</h1><div class="hairline"></div>
     <div class="map-wrap">{campus_map_svg(zone_stats)}</div>
-    <div class="map-note">墨轩湖校区示意图 · 上北下南 · 点区域看线索 · 数字为剩余名额</div>
+    <div class="map-note">墨轩湖校区地图 · 上北下南 · 点区域看线索 · 数字为剩余名额</div>
     <div id="zone-hint" class="card center"><span class="muted">
     点地图上的区域，看看那里藏了什么蛋、有什么线索。</span></div>
     {panels}
