@@ -42,6 +42,33 @@ DEFAULT_QUOTA = 20        # 每码领取名额
 DEFAULT_DAILY_LIMIT = 5   # 每人每天上限
 DEFAULT_DEADLINE = "2026-12-30 23:59"
 
+# 校园区域（示意地图用，坐标为 SVG viewBox 0 0 460 760 内的位置）
+# 布局按高德地图实看的墨轩湖校区相对位置：南北长、东西窄，上北下南；
+# 北临科创大道、东临墨轩湖大道、西侧学府路；墨轩湖南北两片居中偏南。
+# shape: rect(x,y,w,h) / ellipse(cx,cy,rx,ry)；marker 为金蛋标记中心点；
+# map_name 为地图上显示的简称（缺省用 name），fs 为地图字号（缺省 13.5）。
+# 顺序即后台下拉与区域面板的顺序。
+ZONES = [
+    {"key": "north_gate",   "name": "北门",           "shape": "rect",    "geo": (188, 50, 84, 38),   "marker": (230, 72)},
+    {"key": "admin_bldg",   "name": "行政办公楼",     "shape": "rect",    "geo": (52, 98, 140, 54),   "marker": (122, 125)},
+    {"key": "jingwei",      "name": "经纬楼",         "shape": "rect",    "geo": (268, 98, 140, 54),  "marker": (338, 125)},
+    {"key": "minxue",       "name": "敏学楼",         "shape": "rect",    "geo": (216, 168, 92, 56),  "marker": (262, 196)},
+    {"key": "boxue",        "name": "博学楼",         "shape": "rect",    "geo": (316, 168, 92, 56),  "marker": (362, 196)},
+    {"key": "library",      "name": "图书馆",         "shape": "rect",    "geo": (216, 302, 92, 54),  "marker": (262, 329)},
+    {"key": "canteen1",     "name": "1号食堂",        "shape": "rect",    "geo": (316, 238, 92, 50),  "marker": (362, 263)},
+    {"key": "canteen2",     "name": "2号食堂",        "shape": "rect",    "geo": (52, 168, 128, 52),   "marker": (116, 194)},
+    {"key": "dorm_west",    "name": "宿舍区（西片）", "map_name": "宿舍西片", "shape": "rect", "geo": (46, 272, 48, 150), "marker": (70, 347), "fs": 12, "sub_short": True},
+    {"key": "dorm_east",    "name": "宿舍区（东片）", "map_name": "宿舍东片", "shape": "rect", "geo": (316, 302, 92, 82), "marker": (362, 343)},
+    {"key": "basketball",   "name": "篮球场",         "shape": "rect",    "geo": (316, 396, 92, 54),  "marker": (362, 423)},
+    {"key": "gym",          "name": "一号综合馆",     "map_name": "综合馆", "shape": "rect", "geo": (306, 478, 52, 96), "marker": (332, 526), "fs": 12, "sub_short": True},
+    {"key": "field",        "name": "田径场",         "shape": "ellipse", "geo": (390, 526, 34, 58),  "marker": (390, 526), "sub_short": True},
+    {"key": "lake",         "name": "墨轩湖边",       "shape": "ellipse", "geo": (190, 545, 112, 140), "marker": (190, 545)},
+    {"key": "shuangchuang", "name": "双创楼",         "shape": "rect",    "geo": (216, 238, 92, 50),  "marker": (262, 263)},
+]
+ZONE_NAMES = {z["key"]: z["name"] for z in ZONES}
+# 旧版本区域键（已部署数据库里可能有）：不在新列表的蛋归入“位置保密/其他”
+LEGACY_ZONE_NAMES = {"gate": "校门", "canteen": "食堂", "dorm": "学生宿舍区"}
+
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
 
@@ -80,6 +107,8 @@ def init_db():
             quota INTEGER NOT NULL DEFAULT 20,
             claimed INTEGER NOT NULL DEFAULT 0,
             note TEXT DEFAULT '',
+            zone TEXT DEFAULT '',
+            clue TEXT DEFAULT '',
             created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS claims(
@@ -97,6 +126,11 @@ def init_db():
         );
         """
     )
+    # 旧库迁移：已部署的 eggs 表没有 zone/clue 列时自动补上，不丢数据
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(eggs)")}
+    for col in ("zone", "clue"):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE eggs ADD COLUMN {col} TEXT DEFAULT ''")
     defaults = {
         "activity_open": "1",
         "deadline": DEFAULT_DEADLINE,
@@ -336,6 +370,50 @@ justify-content:center;font-size:13px;color:#a89a83;border:1px solid rgba(201,16
 .rank-pts{font-size:17px;font-weight:600;color:#e8cf96;min-width:64px;text-align:right}
 .rank-pts small{font-size:12px;color:#a89a83;font-weight:400}
 .medal-note{font-size:12px;color:#7d705c;letter-spacing:.14em;margin-top:10px}
+/* ---- 校园地图 ---- */
+.map-wrap{margin:16px 0;border:1px solid rgba(201,164,92,.22);border-radius:20px;
+background:rgba(255,248,235,.03);padding:10px 6px 2px;box-shadow:0 18px 40px rgba(0,0,0,.38)}
+.campus-map{width:100%;height:auto;display:block}
+.campus-map .zone{cursor:pointer}
+.campus-map .zone-shape{fill:rgba(201,164,92,.07);stroke:rgba(201,164,92,.5);stroke-width:1.1;
+transition:fill .25s,stroke .25s}
+.campus-map .zone:hover .zone-shape,.campus-map .zone.active .zone-shape{
+fill:rgba(201,164,92,.18);stroke:#d8b36a}
+.campus-map .zone-name{fill:#e6d5ae;font-size:14px;letter-spacing:2px;text-anchor:middle;
+pointer-events:none}
+.campus-map .zone-sub{fill:#a89a83;font-size:10.5px;letter-spacing:1px;text-anchor:middle;
+pointer-events:none}
+.campus-map .road{stroke:rgba(201,164,92,.2);stroke-width:5;stroke-linecap:round;fill:none}
+.campus-map .road-line{stroke:rgba(216,179,106,.35);stroke-width:1;stroke-dasharray:5 5;fill:none}
+.campus-map .lake-shape{fill:rgba(96,128,150,.22);stroke:rgba(150,180,200,.45)}
+.campus-map .marker-egg{fill:url(#markerEgg);stroke:rgba(216,179,106,.8);stroke-width:.8;
+filter:drop-shadow(0 0 7px rgba(216,179,106,.65))}
+.campus-map .marker-badge{fill:#c9a45c}
+.campus-map .marker-num{fill:#2a1408;font-size:10.5px;font-weight:700;text-anchor:middle;
+pointer-events:none}
+.campus-map .zone.exhausted .marker-egg{fill:#5c5347;stroke:rgba(168,154,131,.5);filter:none}
+.campus-map .zone.exhausted .marker-badge{fill:#5c5347}
+.campus-map .zone.exhausted .marker-num{fill:#a89a83}
+.campus-map .zone.empty .zone-shape{stroke:rgba(201,164,92,.28);fill:rgba(201,164,92,.03)}
+.map-note{text-align:center;color:#7d705c;font-size:12px;letter-spacing:.14em;margin:4px 0 12px}
+.zone-panel{display:none}
+.zone-panel.show{display:block;animation:riseIn .45s cubic-bezier(.22,.8,.3,1) both}
+.zone-egg{display:flex;align-items:center;gap:12px;padding:11px 2px;
+border-bottom:1px solid rgba(201,164,92,.14)}
+.zone-egg:last-child{border-bottom:0}
+.zone-egg .tier-name{font-size:15px;color:#f2e9d8;min-width:52px}
+.zone-egg .clue{flex:1;color:#cbbd9f;font-size:13.5px;line-height:1.5}
+.zone-egg .left{font-size:13px;color:#e8cf96;white-space:nowrap}
+.zone-egg.done{opacity:.45}
+.zone-egg.done .left{color:#a89a83}
+.map-entry{display:flex;align-items:center;gap:14px;text-decoration:none;color:#f2e9d8}
+.map-entry .pin{flex:none;width:40px;height:40px;border-radius:50%;
+border:1px solid rgba(216,179,106,.55);display:flex;align-items:center;justify-content:center;
+color:#e8cf96}
+.map-entry .pin svg{width:19px;height:19px}
+.map-entry b{display:block;font-size:15.5px;font-weight:600;letter-spacing:.12em}
+.map-entry span{display:block;font-size:12.5px;color:#a89a83;margin-top:3px;letter-spacing:.04em}
+.map-entry .arrow{margin-left:auto;color:#c9a45c;font-size:18px}
 @media (prefers-reduced-motion:reduce){
  .dust,.confetti{display:none}
  *{animation-duration:.01s !important;animation-iteration-count:1 !important}
@@ -379,6 +457,7 @@ _NAV_ICONS = {
     "home": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11 12 3l9 8"/><path d="M5 10v10h14V10"/><path d="M10 20v-6h4v6"/></svg>',
     "trophy": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4h10v5a5 5 0 0 1-10 0z"/><path d="M7 5H4a3 3 0 0 0 3 4M17 5h3a3 3 0 0 1-3 4"/><path d="M12 14v3M8 21h8M10 17h4l.6 4H9.4z"/></svg>',
     "egg": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3c3.4 0 6.5 5.2 6.5 10a6.5 6.5 0 1 1-13 0C5.5 8.2 8.6 3 12 3z"/></svg>',
+    "map": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-6.5-5.4-6.5-10.2A6.5 6.5 0 0 1 12 4a6.5 6.5 0 0 1 6.5 6.8C18.5 15.6 12 21 12 21z"/><circle cx="12" cy="10.6" r="2.3"/></svg>',
 }
 
 _DUST_JS = """<script>
@@ -395,6 +474,7 @@ document.body.appendChild(box);})();
 
 def page(title, body, player=None):
     nav = (f'<div class="nav"><a href="/">{_NAV_ICONS["home"]}首页</a>'
+           f'<a href="/map">{_NAV_ICONS["map"]}地图</a>'
            f'<a href="/#board">{_NAV_ICONS["trophy"]}排行榜</a>'
            f'<a href="/me">{_NAV_ICONS["egg"]}我的</a></div>')
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
@@ -427,6 +507,11 @@ def index():
     <div class="hero-egg">{egg_svg('gold')}</div>
     <div><span class="hero-meta">{'活动进行中' if is_open else '活动暂未开放'}
     · 统计截止 {esc(deadline)}</span></div></div>"""
+
+    body += f"""<div class="card"><a class="map-entry" href="/map">
+    <span class="pin">{_NAV_ICONS['map']}</span>
+    <span><b>校园藏蛋地图</b><span>看看每个区域还剩多少蛋，照着线索去现场找二维码</span></span>
+    <span class="arrow">›</span></a></div>"""
 
     if player:
         n, pts = player_stats(player["id"])
@@ -633,6 +718,189 @@ def me():
     return page("我的战绩", body, player)
 
 
+# ---------------- 校园地图 ----------------
+def _zone_shape_svg(zone, state="has"):
+    # 关键样式同时写内联属性，不只靠 CSS，兼容各种手机浏览器内核
+    g = zone["geo"]
+    cls = "zone-shape lake-shape" if zone["key"] == "lake" else "zone-shape"
+    if zone["key"] == "lake":
+        fill, stroke = "rgba(96,128,150,0.22)", "rgba(150,180,200,0.45)"
+    elif state == "empty":
+        fill, stroke = "rgba(201,164,92,0.03)", "rgba(201,164,92,0.28)"
+    else:
+        fill, stroke = "rgba(201,164,92,0.07)", "rgba(201,164,92,0.5)"
+    if zone["shape"] == "ellipse":
+        return (f'<ellipse class="{cls}" cx="{g[0]}" cy="{g[1]}" '
+                f'rx="{g[2]}" ry="{g[3]}" fill="{fill}" stroke="{stroke}" '
+                f'stroke-width="1.1"/>')
+    return (f'<rect class="{cls}" x="{g[0]}" y="{g[1]}" width="{g[2]}" '
+            f'height="{g[3]}" rx="10" fill="{fill}" stroke="{stroke}" '
+            f'stroke-width="1.1"/>')
+
+
+def campus_map_svg(zone_stats):
+    """墨轩湖校区示意平面图（纯 SVG，上北下南）。
+    布局按高德实看相对位置：校区南北长东西窄，北门居中、行政楼在西、
+    经纬楼在东，教学楼群在北部偏东，2号食堂+网球场在西北，墨轩湖南北
+    两片居中偏南（北片小南片大，中间有桥），图书馆在北片湖南端东岸，
+    宿舍西片沿北片湖西岸、东片在东岸，1号食堂临东侧大道，篮球场在
+    东片宿舍以南，综合馆在东南、田径场在其正东。校外建筑不画。
+    zone_stats: key -> (蛋数, 剩余名额)"""
+    parts = ["""<svg class="campus-map" viewBox="0 0 460 760"
+    xmlns="http://www.w3.org/2000/svg" role="img" aria-label="墨轩湖校区示意图">
+    <defs><radialGradient id="markerEgg" cx="38%" cy="24%" r="88%">
+    <stop offset="0%" stop-color="#f9ecc8"/><stop offset="55%" stop-color="#e3c078"/>
+    <stop offset="100%" stop-color="#b98d4e"/></radialGradient></defs>"""]
+    # 校区边界 + 周边道路名 + 指北针
+    parts.append(
+        '<rect x="38" y="42" width="384" height="678" rx="18" fill="none" '
+        'stroke="rgba(201,164,92,0.35)" stroke-width="1.2"/>'
+        '<text x="110" y="30" fill="#a89a83" font-size="12" letter-spacing="3" '
+        'text-anchor="middle">科创大道</text>'
+        '<text x="22" y="352" fill="#a89a83" font-size="12" text-anchor="middle">'
+        '<tspan x="22">学</tspan><tspan x="22" dy="17">府</tspan>'
+        '<tspan x="22" dy="17">路</tspan></text>'
+        '<text x="440" y="336" fill="#a89a83" font-size="12" text-anchor="middle">'
+        '<tspan x="440">墨</tspan><tspan x="440" dy="17">轩</tspan>'
+        '<tspan x="440" dy="17">湖</tspan><tspan x="440" dy="17">大</tspan>'
+        '<tspan x="440" dy="17">道</tspan></text>'
+        '<g stroke="#c9a45c" fill="#c9a45c">'
+        '<line x1="402" y1="86" x2="402" y2="62" stroke-width="1.2"/>'
+        '<path d="M402 54 L397 66 L407 66 Z" stroke="none"/>'
+        '<text x="402" y="102" fill="#e6d5ae" font-size="12" stroke="none" '
+        'text-anchor="middle">北</text></g>')
+    # 墨轩湖北片（南片是 lake 区域本身）+ 两片之间的桥路
+    parts.append(
+        '<ellipse cx="190" cy="300" rx="88" ry="60" '
+        'fill="rgba(96,128,150,0.22)" stroke="rgba(150,180,200,0.45)" '
+        'stroke-width="1.1"/>'
+        '<path class="road" d="M46 374 L414 374" fill="none" '
+        'stroke="rgba(201,164,92,0.2)" stroke-width="5" stroke-linecap="round"/>'
+        '<path class="road-line" d="M46 374 L414 374" fill="none" '
+        'stroke="rgba(216,179,106,0.35)" stroke-width="1" stroke-dasharray="5 5"/>')
+    # 非藏蛋地标：网球场（2号食堂以南）、圆形广场（南片湖西北岸）
+    parts.append(
+        '<g><rect x="52" y="230" width="88" height="30" rx="8" '
+        'fill="rgba(201,164,92,0.04)" stroke="rgba(201,164,92,0.3)" stroke-width="1"/>'
+        '<text x="96" y="249" fill="#a89a83" font-size="11.5" letter-spacing="2" '
+        'text-anchor="middle">网球场</text></g>'
+        '<g><circle cx="72" cy="455" r="25" fill="rgba(201,164,92,0.04)" '
+        'stroke="rgba(201,164,92,0.3)" stroke-width="1"/>'
+        '<text x="72" y="459" fill="#a89a83" font-size="10.5" letter-spacing="1" '
+        'text-anchor="middle">圆形广场</text></g>')
+    # 湖面先画，建筑压在上面，避免遮挡标记
+    for zone in sorted(ZONES, key=lambda z: z["key"] != "lake"):
+        n_eggs, remaining = zone_stats.get(zone["key"], (0, 0))
+        mx, my = zone["marker"]
+        short = zone.get("sub_short")
+        if n_eggs == 0:
+            state, sub = "empty", "暂无" if short else "暂无金蛋"
+        elif remaining == 0:
+            state, sub = "exhausted", "已抢完"
+        else:
+            state, sub = "has", f"剩{remaining}" if short else f"剩 {remaining} 个名额"
+        marker = ""
+        if n_eggs:
+            # 金蛋标记 + 剩余名额角标；名称放在标记上方，副标题在下方
+            egg_fill = "#5c5347" if state == "exhausted" else "url(#markerEgg)"
+            badge_fill = "#5c5347" if state == "exhausted" else "#c9a45c"
+            num_fill = "#a89a83" if state == "exhausted" else "#2a1408"
+            badge_r = 9.5 if remaining < 100 else 12.5
+            marker = (f'<path class="marker-egg" transform="translate({mx-12},{my-4}) scale(0.18)" '
+                      f'fill="{egg_fill}" stroke="rgba(216,179,106,0.8)" stroke-width="4" '
+                      f'd="M50 4 C69 4 87 37 87 62 C87 85 70 99 50 99 '
+                      f'C30 99 13 85 13 62 C13 37 31 4 50 4 Z"/>'
+                      f'<circle class="marker-badge" cx="{mx+13}" cy="{my-2}" r="{badge_r}" '
+                      f'fill="{badge_fill}"/>'
+                      f'<text class="marker-num" x="{mx+13}" y="{my+1.8}" fill="{num_fill}" '
+                      f'font-size="10.5" font-weight="700" text-anchor="middle">{remaining}</text>')
+            name_y, sub_y = my - 16, my + 26
+        else:
+            name_y, sub_y = my - 2, my + 16
+        parts.append(
+            f'<g class="zone {state}" data-zone="{zone["key"]}" '
+            f'onclick="showZone(\'{zone["key"]}\')">'
+            f'{_zone_shape_svg(zone, state)}{marker}'
+            f'<text class="zone-name" x="{mx}" y="{name_y}" fill="#e6d5ae" '
+            f'font-size="{zone.get("fs", 13.5)}" letter-spacing="2" '
+            f'text-anchor="middle">{zone.get("map_name", zone["name"])}</text>'
+            f'<text class="zone-sub" x="{mx}" y="{sub_y}" fill="#a89a83" '
+            f'font-size="10.5" letter-spacing="1" text-anchor="middle">{sub}</text></g>')
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+@app.route("/map")
+def campus_map():
+    player = current_player()
+    if not player:
+        session["next_url"] = "/map"
+        return redirect(url_for("index"))
+    eggs = db().execute("SELECT * FROM eggs ORDER BY id").fetchall()
+    by_zone = {z["key"]: [] for z in ZONES}
+    unassigned = []
+    for e in eggs:
+        if e["zone"] in by_zone:
+            by_zone[e["zone"]].append(e)
+        else:
+            unassigned.append(e)
+    zone_stats = {
+        key: (len(lst), sum(e["quota"] - e["claimed"] for e in lst))
+        for key, lst in by_zone.items()
+    }
+
+    def egg_rows(lst):
+        rows = ""
+        for e in lst:
+            remaining = e["quota"] - e["claimed"]
+            done = remaining <= 0
+            clue = esc(e["clue"]) if e["clue"] else "没有线索，靠眼力找"
+            left = "已抢完" if done else f"剩 {remaining} 个名额"
+            rows += (f'<div class="zone-egg{" done" if done else ""}">'
+                     f'<span class="tier-name">{TIERS[e["tier"]]["name"]}</span>'
+                     f'<span class="clue">{clue}</span>'
+                     f'<span class="left">{left}</span></div>')
+        return rows or '<div class="muted">这个区域暂时没有藏蛋。</div>'
+
+    panels = ""
+    for zone in ZONES:
+        n_eggs, remaining = zone_stats[zone["key"]]
+        summary = (f"共 {n_eggs} 个蛋 · 还剩 {remaining} 个名额" if n_eggs
+                   else "暂时没有藏蛋")
+        panels += (f'<div class="card zone-panel" id="panel-{zone["key"]}">'
+                   f'<h2>{zone["name"]}</h2><div class="muted" style="margin-bottom:6px">'
+                   f'{summary}</div>{egg_rows(by_zone[zone["key"]])}</div>')
+    if unassigned:
+        # 未指定区域、以及旧版本区域名（校门/食堂/学生宿舍区）的蛋都归这里，不丢蛋
+        n_left = sum(e["quota"] - e["claimed"] for e in unassigned)
+        panels += (f'<div class="card"><h2>位置保密/其他</h2>'
+                   f'<div class="muted" style="margin-bottom:6px">共 {len(unassigned)} 个蛋 · '
+                   f'还剩 {n_left} 个名额，藏在哪儿先不告诉你</div>'
+                   f'{egg_rows(unassigned)}</div>')
+
+    body = f"""<div class="eyebrow" style="margin-top:30px">Campus Map</div>
+    <h1>校园藏蛋地图</h1><div class="hairline"></div>
+    <div class="map-wrap">{campus_map_svg(zone_stats)}</div>
+    <div class="map-note">墨轩湖校区示意图 · 上北下南 · 点区域看线索 · 数字为剩余名额</div>
+    <div id="zone-hint" class="card center"><span class="muted">
+    点地图上的区域，看看那里藏了什么蛋、有什么线索。</span></div>
+    {panels}
+    <script>
+    function showZone(key){{
+      document.querySelectorAll('.zone-panel').forEach(function(p){{p.classList.remove('show');}});
+      document.querySelectorAll('.campus-map .zone').forEach(function(z){{z.classList.remove('active');}});
+      var panel=document.getElementById('panel-'+key);
+      if(panel){{panel.classList.add('show');
+        panel.scrollIntoView({{behavior:'smooth',block:'nearest'}});}}
+      var g=document.querySelector('.campus-map .zone[data-zone="'+key+'"]');
+      if(g){{g.classList.add('active');}}
+      var hint=document.getElementById('zone-hint');
+      if(hint){{hint.style.display='none';}}
+    }}
+    </script>"""
+    return page("校园藏蛋地图", body, player)
+
+
 # ---------------- 管理后台 ----------------
 def admin_required():
     return session.get("is_admin") is True
@@ -662,8 +930,12 @@ def admin():
 
     egg_rows = ""
     for e in eggs:
+        zone_name = ZONE_NAMES.get(e["zone"]) or (
+            f"位置保密/其他（旧区域：{LEGACY_ZONE_NAMES[e['zone']]}）"
+            if e["zone"] in LEGACY_ZONE_NAMES else "未指定")
         egg_rows += (f"<tr><td>{esc(e['code_no'])}</td><td>{TIERS[e['tier']]['name']}</td>"
                      f"<td>{e['claimed']}/{e['quota']}（剩{e['quota']-e['claimed']}）</td>"
+                     f"<td>{esc(zone_name)}</td><td>{esc(e['clue']) or '—'}</td>"
                      f"<td>{esc(e['note'])}</td>"
                      f"""<td><form method="post" action="/admin/reset_egg" style="display:inline">
                      <input type="hidden" name="egg_id" value="{e['id']}">
@@ -692,7 +964,12 @@ def admin():
       <option value="silver">银蛋（3分）</option>
       <option value="gold">金蛋（5分）</option></select></label>
     <label>每码名额<input name="quota" type="number" value="{DEFAULT_QUOTA}" min="1" max="1000"></label>
-    <label>备注（如藏匿地点）<input name="note" placeholder="可选"></label>
+    <label>藏蛋区域（显示在校园地图上）<select name="zone">
+      <option value="">未指定（位置保密）</option>
+      {''.join(f'<option value="{z["key"]}">{z["name"]}</option>' for z in ZONES)}
+      </select></label>
+    <label>线索（给同学看的模糊提示，如“讲台侧面”）<input name="clue" placeholder="可选，地图页会显示"></label>
+    <label>备注（仅管理员可见，如精确藏点）<input name="note" placeholder="可选"></label>
     <button class="btn">生成</button></form></div>
 
     <div class="card"><h2>活动设置</h2>
@@ -705,8 +982,8 @@ def admin():
     <button class="btn">保存设置</button></form></div>
 
     <div class="card"><h2>全部金蛋</h2><table>
-    <tr><th>编号</th><th>等级</th><th>已捡/名额</th><th>备注</th><th></th></tr>
-    {egg_rows or '<tr><td colspan="5" class="muted">还没有生成金蛋</td></tr>'}</table></div>
+    <tr><th>编号</th><th>等级</th><th>已捡/名额</th><th>区域</th><th>线索</th><th>备注</th><th></th></tr>
+    {egg_rows or '<tr><td colspan="7" class="muted">还没有生成金蛋</td></tr>'}</table></div>
 
     <div class="card"><h2>玩家排名</h2><table>
     <tr><th>#</th><th>玩家</th><th>蛋数</th><th>总分</th><th></th></tr>
@@ -724,6 +1001,10 @@ def admin_generate():
         tier = "normal"
     quota = max(1, int(request.form.get("quota", DEFAULT_QUOTA)))
     note = request.form.get("note", "").strip()
+    zone = request.form.get("zone", "").strip()
+    if zone not in ZONE_NAMES:
+        zone = ""
+    clue = request.form.get("clue", "").strip()[:100]
     conn = db()
     start = conn.execute("SELECT COUNT(*) n FROM eggs").fetchone()["n"]
     for i in range(count):
@@ -733,8 +1014,9 @@ def admin_generate():
             start += 1
             code_no = f"EGG-{start + i + 1:03d}"
         conn.execute(
-            "INSERT INTO eggs(code_no,tier,points,quota,note,created_at) VALUES(?,?,?,?,?,?)",
-            (code_no, tier, TIERS[tier]["points"], quota, note, now_str()))
+            "INSERT INTO eggs(code_no,tier,points,quota,note,zone,clue,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (code_no, tier, TIERS[tier]["points"], quota, note, zone, clue, now_str()))
     conn.commit()
     return redirect(url_for("admin"))
 
