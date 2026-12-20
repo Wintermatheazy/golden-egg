@@ -14,6 +14,7 @@ import hmac
 import io
 import os
 import random
+import re
 import sqlite3
 import base64
 import zipfile
@@ -145,6 +146,10 @@ def init_db():
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS whitelist(
+            student_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL
+        );
         """
     )
     # 旧库迁移：已部署的 eggs 表没有 zone/clue/x/y 列时自动补上，不丢数据。
@@ -179,6 +184,34 @@ def set_setting(key, value):
         (key, value),
     )
     db().commit()
+
+
+# ---------------- 登录白名单 ----------------
+# 名单只存数据库（后台导入），绝不写进代码——代码在公开仓库。
+# 白名单为空 = 不限制（任何人可登录，避免导入前把自己锁死）；
+# 非空时只有学号在名单内且姓名完全一致才能登录。
+def whitelist_map():
+    return {r["student_id"]: r["name"]
+            for r in db().execute("SELECT student_id, name FROM whitelist")}
+
+
+def parse_whitelist_text(text):
+    """解析粘贴的名单，每行“姓名 学号”或“学号 姓名”。
+    分隔符可为空格/逗号/制表符。返回 ({学号: 姓名}, [无法识别的行])。"""
+    entries, bad = {}, []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        tokens = [t for t in re.split(r"[\s,，;；、]+", line) if t]
+        # 学号 = 最长的纯数字串（至少 6 位，避免把序号当学号）
+        id_tokens = [t for t in tokens if t.isdigit() and len(t) >= 6]
+        name_tokens = [t for t in tokens if not t.isdigit()]
+        if len(id_tokens) != 1 or not name_tokens:
+            bad.append(line)
+            continue
+        entries[id_tokens[0]] = name_tokens[0]
+    return entries, bad
 
 
 # ---------------- 二维码 token（HMAC 签名，防伪造） ----------------
@@ -343,7 +376,7 @@ display:flex;align-items:center;gap:12px}
 .card h2::after{content:'';flex:1;height:1px;
 background:linear-gradient(90deg,rgba(201,164,92,.45),transparent)}
 label{display:block;font-size:13px;color:#a89a83;letter-spacing:.06em;margin-top:8px}
-input,select{width:100%;padding:13px 14px;border:1px solid rgba(201,164,92,.3);border-radius:12px;
+input,select,textarea{width:100%;padding:13px 14px;border:1px solid rgba(201,164,92,.3);border-radius:12px;
 font-size:16px;margin:7px 0;background:rgba(0,0,0,.28);color:#f6eeda;outline:none;
 transition:border-color .2s,box-shadow .2s}
 input::placeholder{color:#7d705c}
@@ -588,12 +621,16 @@ def index():
         <div class="muted">找到藏起来的二维码，扫一扫即可捡蛋</div>
         <a class="btn gray" href="/logout">退出登录</a></div>"""
     else:
-        body += """<div class="card"><h2>登录</h2>
+        wl_on = bool(whitelist_map())
+        name_hint = "姓名（必填，需与活动名单一致）" if wl_on else "姓名（首次登录填写，之后可不填）"
+        login_hint = ("本活动仅限名单内同学参加，请填学号和姓名登录。" if wl_on
+                      else "首次用学号+姓名自动注册，之后只填学号即可。")
+        body += f"""<div class="card"><h2>登录</h2>
         <form method="post" action="/login">
         <input name="student_id" placeholder="学号" required inputmode="numeric">
-        <input name="name" placeholder="姓名（首次登录填写，之后可不填）">
+        <input name="name" placeholder="{name_hint}">
         <button class="btn">登录 / 注册</button></form>
-        <div class="muted">首次用学号+姓名自动注册，之后只填学号即可。</div></div>"""
+        <div class="muted">{login_hint}</div></div>"""
 
     medals = ["🥇", "🥈", "🥉"]
     if board:
@@ -632,6 +669,10 @@ def login():
     if not student_id:
         return page("登录", '<div class="card center">请填写学号。<a href="/">返回</a></div>')
     conn = db()
+    wl = whitelist_map()
+    if wl and wl.get(student_id) != name:
+        return page("登录", '<div class="card center">不在活动名单内，请核对学号和姓名。'
+                            '<a href="/">返回</a></div>')
     player = conn.execute("SELECT * FROM players WHERE student_id=?",
                           (student_id,)).fetchone()
     if player is None:
@@ -645,6 +686,10 @@ def login():
         pid = cur.lastrowid
     else:
         pid = player["id"]
+        if wl and player["name"] != wl[student_id]:
+            conn.execute("UPDATE players SET name=? WHERE id=?",
+                         (wl[student_id], pid))
+            conn.commit()
     session["player_id"] = pid
     nxt = session.pop("next_url", None)
     return redirect(nxt or url_for("index"))
@@ -675,7 +720,7 @@ def claim_egg(token):
         <p class="muted">登录后即可捡走 · {tier['points']} 分</p>
         <form method="post" action="/login">
         <input name="student_id" placeholder="学号" required inputmode="numeric">
-        <input name="name" placeholder="姓名（首次登录填写）">
+        <input name="name" placeholder="{'姓名（必填，需与活动名单一致）' if whitelist_map() else '姓名（首次登录填写）'}">
         <button class="btn">登录并捡蛋</button></form></div>"""
         return page("捡金蛋", body)
 
@@ -1146,6 +1191,7 @@ def admin():
     total_claimed = conn.execute("SELECT COUNT(*) n FROM claims").fetchone()["n"]
     eggs = conn.execute("SELECT * FROM eggs ORDER BY id").fetchall()
     board = leaderboard()
+    wl = whitelist_map()
     is_open = get_setting("activity_open", "1") == "1"
     deadline = get_setting("deadline", DEFAULT_DEADLINE)
     daily_limit = get_setting("daily_limit", str(DEFAULT_DAILY_LIMIT))
@@ -1171,7 +1217,9 @@ def admin():
                      <button style="color:#e88">删除</button></form></td></tr>""")
     board_rows = ""
     for i, r in enumerate(board):
-        board_rows += (f"<tr><td>{i+1}</td><td>{esc(r['name'])}（{esc(r['student_id'])}）</td>"
+        not_wl = (f' <span class="badge">不在白名单</span>'
+                  if wl and wl.get(r["student_id"]) != r["name"] else "")
+        board_rows += (f"<tr><td>{i+1}</td><td>{esc(r['name'])}（{esc(r['student_id'])}）{not_wl}</td>"
                        f"<td>{r['eggs']} 个</td><td>{r['pts']} 分</td>"
                        f"""<td><form method="post" action="/admin/clear_player" style="display:inline">
                        <input type="hidden" name="player_id" value="{r['id']}">
@@ -1215,6 +1263,21 @@ def admin():
     <p class="muted" style="margin:10px 0 0">在地图上钉位置（可选，本批蛋都钉在这一点；不点就只按上面的区域显示）</p>
     {map_picker_html()}
     <button class="btn">生成</button></form></div>
+
+    <div class="card"><h2>登录白名单</h2>
+    <p>当前白名单 <b>{len(wl)}</b> 人 ·
+    {'已启用：只有名单内学号+姓名完全一致才能登录' if wl else '未启用：任何人可登录（导入名单后自动启用）'}</p>
+    <form method="post" action="/admin/whitelist_import">
+    <label>粘贴名单（每行一人，“姓名 学号”或“学号 姓名”，空格/逗号/制表符分隔均可）
+    <textarea name="roster" rows="8" placeholder="张三 20260000000001"></textarea></label>
+    <label>导入模式<select name="mode">
+      <option value="replace">覆盖现有白名单</option>
+      <option value="append">追加到现有白名单</option></select></label>
+    <button class="btn">导入白名单</button></form>
+    <form method="post" action="/admin/whitelist_clear"
+      onsubmit="return confirm('确定清空登录白名单吗？清空后任何人都能登录。')">
+    <button class="btn" style="background:none;border:1px solid rgba(232,136,136,.6);color:#e88">
+    清空白名单（恢复开放登录）</button></form></div>
 
     <div class="card"><h2>活动设置</h2>
     <form method="post" action="/admin/settings">
@@ -1396,6 +1459,47 @@ def admin_delete_player():
     except Exception:
         conn.rollback()
         raise
+    return redirect(url_for("admin"))
+
+
+@app.route("/admin/whitelist_import", methods=["POST"])
+def admin_whitelist_import():
+    if not admin_required():
+        abort(403)
+    entries, bad = parse_whitelist_text(request.form.get("roster", ""))
+    mode = request.form.get("mode", "replace")
+    conn = db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if mode == "replace":
+            conn.execute("DELETE FROM whitelist")
+        conn.executemany(
+            "INSERT INTO whitelist(student_id,name) VALUES(?,?) "
+            "ON CONFLICT(student_id) DO UPDATE SET name=excluded.name",
+            list(entries.items()))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    total = conn.execute("SELECT COUNT(*) n FROM whitelist").fetchone()["n"]
+    bad_html = ""
+    if bad:
+        bad_html = ("<p>以下 %d 行无法识别，已跳过：</p><p class='muted'>%s</p>"
+                    % (len(bad), "<br>".join(esc(b) for b in bad)))
+    return page("登录白名单",
+                f"""<h1>登录白名单</h1><div class="card">
+                <p>导入成功 <b>{len(entries)}</b> 人（{'覆盖' if mode == 'replace' else '追加'}模式），
+                当前白名单共 <b>{total}</b> 人。</p>{bad_html}
+                <a class="btn" href="/admin">返回管理后台</a></div>""")
+
+
+@app.route("/admin/whitelist_clear", methods=["POST"])
+def admin_whitelist_clear():
+    if not admin_required():
+        abort(403)
+    conn = db()
+    conn.execute("DELETE FROM whitelist")
+    conn.commit()
     return redirect(url_for("admin"))
 
 
