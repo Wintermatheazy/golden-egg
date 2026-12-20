@@ -73,6 +73,19 @@ ZONES = [
 ZONE_NAMES = {z["key"]: z["name"] for z in ZONES}
 # 旧版本区域键（已部署数据库里可能有）：不在新列表的蛋归入“位置保密/其他”
 LEGACY_ZONE_NAMES = {"gate": "校门", "canteen": "食堂", "dorm": "学生宿舍区"}
+MAP_W, MAP_H = 520, 600  # 地图 SVG viewBox 尺寸，x/y 坐标百分比按此换算
+
+
+def parse_map_xy(form):
+    """从表单读地图坐标百分比；没点地图/不合法时返回 (None, None)。"""
+    try:
+        x = float(form.get("x", ""))
+        y = float(form.get("y", ""))
+    except (TypeError, ValueError):
+        return None, None
+    if not (0 <= x <= 100 and 0 <= y <= 100):
+        return None, None
+    return round(x, 1), round(y, 1)
 
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
@@ -114,6 +127,8 @@ def init_db():
             note TEXT DEFAULT '',
             zone TEXT DEFAULT '',
             clue TEXT DEFAULT '',
+            x REAL,
+            y REAL,
             created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS claims(
@@ -131,11 +146,15 @@ def init_db():
         );
         """
     )
-    # 旧库迁移：已部署的 eggs 表没有 zone/clue 列时自动补上，不丢数据
+    # 旧库迁移：已部署的 eggs 表没有 zone/clue/x/y 列时自动补上，不丢数据。
+    # x/y 为地图坐标百分比（0-100），NULL 表示未钉点、只按区域显示。
     cols = {r[1] for r in conn.execute("PRAGMA table_info(eggs)")}
     for col in ("zone", "clue"):
         if col not in cols:
             conn.execute(f"ALTER TABLE eggs ADD COLUMN {col} TEXT DEFAULT ''")
+    for col in ("x", "y"):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE eggs ADD COLUMN {col} REAL")
     defaults = {
         "activity_open": "1",
         "deadline": DEFAULT_DEADLINE,
@@ -400,6 +419,22 @@ pointer-events:none}
 .campus-map .zone.exhausted .marker-badge{fill:#5c5347}
 .campus-map .zone.exhausted .marker-num{fill:#a89a83}
 .campus-map .zone.empty .zone-shape{stroke:rgba(201,164,92,.28);fill:rgba(201,164,92,.03)}
+.campus-map .egg-pin{cursor:pointer}
+.campus-map .egg-pin .pin-halo{fill:rgba(216,179,106,.16);stroke:rgba(216,179,106,.75);
+stroke-width:1.2;transition:fill .2s}
+.campus-map .egg-pin:hover .pin-halo,.campus-map .egg-pin.active .pin-halo{
+fill:rgba(216,179,106,.38);stroke:#f0d9a0}
+.campus-map .egg-pin .pin-egg{stroke:rgba(42,20,8,.55);stroke-width:5;
+filter:drop-shadow(0 0 5px rgba(216,179,106,.8))}
+.campus-map .egg-pin.exhausted .pin-halo{fill:rgba(120,110,95,.12);stroke:rgba(168,154,131,.5)}
+.campus-map .egg-pin.exhausted .pin-egg{fill:#5c5347;filter:none}
+.map-picker{max-width:340px;margin:10px auto}
+.map-picker .campus-map{cursor:crosshair;touch-action:manipulation;
+-webkit-tap-highlight-color:transparent}
+.map-picker .zone{cursor:crosshair}
+.picker-status{text-align:center;color:#cbbd9f;font-size:13px;margin:8px 0 2px;letter-spacing:.04em}
+.picker-clear{display:block;margin:6px auto 2px;background:none;border:1px solid rgba(201,164,92,.4);
+color:#e8cf96;border-radius:999px;padding:6px 18px;font-size:13px;cursor:pointer}
 .map-note{text-align:center;color:#7d705c;font-size:12px;letter-spacing:.14em;margin:4px 0 12px}
 .zone-panel{display:none}
 .zone-panel.show{display:block;animation:riseIn .45s cubic-bezier(.22,.8,.3,1) both}
@@ -754,14 +789,35 @@ def _bldg_bars(x, y, w, rows, gap=16, h=9):
         f'stroke-width="0.8"/>' for i in range(rows))
 
 
-def campus_map_svg(zone_stats):
+def _pin_svg(egg):
+    """地图上的精确钉点：小金蛋 + 光晕圈，点开看这个蛋的详情。"""
+    cx, cy = egg["x"] / 100 * MAP_W, egg["y"] / 100 * MAP_H
+    remaining = egg["quota"] - egg["claimed"]
+    done = remaining <= 0
+    fill = {"gold": "#e3c078", "silver": "#c9ccd2",
+            "normal": "#e8dcc0"}.get(egg["tier"], "#e3c078")
+    if done:
+        fill = "#5c5347"
+    return (f'<g class="egg-pin{" exhausted" if done else ""}" '
+            f'data-egg="{egg["id"]}" onclick="showEgg({egg["id"]})">'
+            f'<title>{TIERS[egg["tier"]]["name"]} · '
+            f'{"已抢完" if done else f"剩 {remaining} 个名额"}</title>'
+            f'<circle class="pin-halo" cx="{cx:.1f}" cy="{cy:.1f}" r="13"/>'
+            f'<path class="pin-egg" transform="translate({cx-5.5:.1f},{cy-7:.1f}) scale(0.11)" '
+            f'fill="{fill}" d="M50 4 C69 4 87 37 87 62 C87 85 70 99 50 99 '
+            f'C30 99 13 85 13 62 C13 37 31 4 50 4 Z"/></g>')
+
+
+def campus_map_svg(zone_stats, pins=None, picker=False, picker_xy=None):
     """墨轩湖校区地图（纯 SVG，上北下南），轮廓照高德卫星截图描：
     北边科创大道、东侧墨轩湖大道、西侧学府路；墨轩湖北片上窄下宽东岸直、
     南片更大东北岸弯，两片之间东西向道路；行政楼北侧中部、经纬楼东北、
     教学楼群在北片湖东岸、图书馆在其南、宿舍西片沿湖西一排、东片成排、
     篮球场群在东片以南、综合馆+红色跑道田径场在东南角、圆形广场在
-    南片湖西北岸。校外建筑不画。zone_stats: key -> (蛋数, 剩余名额)"""
-    parts = ["""<svg class="campus-map" viewBox="0 0 520 600"
+    南片湖西北岸。校外建筑不画。zone_stats: key -> (蛋数, 剩余名额)，
+    只统计没钉点的蛋（钉了点的蛋以 pins 精确钉点单独显示，不重复汇总）。
+    picker=True 时是管理员选点小地图：区域不可点，整图可点放标记。"""
+    parts = [f"""<svg class="campus-map" {'id="picker-map" ' if picker else ''}viewBox="0 0 520 600"
     xmlns="http://www.w3.org/2000/svg" role="img" aria-label="墨轩湖校区地图">
     <defs><radialGradient id="markerEgg" cx="38%" cy="24%" r="88%">
     <stop offset="0%" stop-color="#f9ecc8"/><stop offset="55%" stop-color="#e3c078"/>
@@ -872,17 +928,75 @@ def campus_map_svg(zone_stats):
             name_y, sub_y = my - 16, my + 26
         else:
             name_y, sub_y = my - 2, my + 16
+        onclick = "" if picker else f' onclick="showZone(\'{zone["key"]}\')"'
         parts.append(
-            f'<g class="zone {state}" data-zone="{zone["key"]}" '
-            f'onclick="showZone(\'{zone["key"]}\')">'
+            f'<g class="zone {state}" data-zone="{zone["key"]}"{onclick}>'
             f'{_zone_shape_svg(zone, state)}{texture.get(zone["key"], "")}{marker}'
             f'<text class="zone-name" x="{mx}" y="{name_y}" fill="#e6d5ae" '
             f'font-size="{zone.get("fs", 13.5)}" letter-spacing="2" '
             f'text-anchor="middle">{zone.get("map_name", zone["name"])}</text>'
             f'<text class="zone-sub" x="{mx}" y="{sub_y}" fill="#a89a83" '
             f'font-size="10.5" letter-spacing="1" text-anchor="middle">{sub}</text></g>')
+    # 精确钉点压在区域标记之上，小而醒目
+    for egg in (pins or []):
+        parts.append(_pin_svg(egg))
+    if picker:
+        # 管理员选点标记（JS 点击地图时移动它），初始位置为已有坐标
+        if picker_xy:
+            cx, cy = picker_xy[0] / 100 * MAP_W, picker_xy[1] / 100 * MAP_H
+            disp = ""
+        else:
+            cx, cy, disp = MAP_W / 2, MAP_H / 2, ' style="display:none"'
+        parts.append(
+            f'<g id="picker-pin"{disp} pointer-events="none">'
+            f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="14" fill="rgba(216,179,106,.22)" '
+            f'stroke="#f0d9a0" stroke-width="1.6"/>'
+            f'<path transform="translate({cx-7:.1f},{cy-9:.1f}) scale(0.14)" '
+            f'fill="#e3c078" stroke="rgba(42,20,8,.55)" stroke-width="4" '
+            f'd="M50 4 C69 4 87 37 87 62 C87 85 70 99 50 99 '
+            f'C30 99 13 85 13 62 C13 37 31 4 50 4 Z"/></g>')
     parts.append("</svg>")
     return "".join(parts)
+
+
+def map_picker_html(initial_xy=None):
+    """管理员选点小地图 + 隐藏坐标字段：点地图任意位置放金蛋标记，
+    坐标百分比随表单提交；不点就留空、只按区域显示。手机点按同样有效。"""
+    x_val = f"{initial_xy[0]:.1f}" if initial_xy else ""
+    y_val = f"{initial_xy[1]:.1f}" if initial_xy else ""
+    status = (f"已钉在地图 {initial_xy[0]:.0f}%, {initial_xy[1]:.0f}% 处，点别处可改"
+              if initial_xy else "还没钉点：点地图任意位置放金蛋，不点就只按区域显示")
+    return f"""<div class="map-picker"><div class="map-wrap">
+    {campus_map_svg({}, picker=True, picker_xy=initial_xy)}</div>
+    <input type="hidden" style="display:none" name="x" id="pick-x" value="{x_val}">
+    <input type="hidden" style="display:none" name="y" id="pick-y" value="{y_val}">
+    <div class="picker-status" id="pick-status">{status}</div>
+    <button type="button" class="picker-clear" id="pick-clear">清除钉点</button></div>
+    <script>
+    (function(){{
+      var svg=document.getElementById('picker-map');
+      var pin=document.getElementById('picker-pin');
+      var fx=document.getElementById('pick-x'), fy=document.getElementById('pick-y');
+      var st=document.getElementById('pick-status');
+      svg.addEventListener('click',function(ev){{
+        var r=svg.getBoundingClientRect();
+        var px=Math.min(100,Math.max(0,(ev.clientX-r.left)/r.width*100));
+        var py=Math.min(100,Math.max(0,(ev.clientY-r.top)/r.height*100));
+        fx.value=px.toFixed(1); fy.value=py.toFixed(1);
+        var cx=px/100*{MAP_W}, cy=py/100*{MAP_H};
+        pin.style.display='';
+        pin.querySelector('circle').setAttribute('cx',cx);
+        pin.querySelector('circle').setAttribute('cy',cy);
+        pin.querySelector('path').setAttribute('transform',
+          'translate('+(cx-7)+','+(cy-9)+') scale(0.14)');
+        st.textContent='已钉在地图 '+px.toFixed(0)+'%, '+py.toFixed(0)+'% 处，点别处可改';
+      }});
+      document.getElementById('pick-clear').addEventListener('click',function(){{
+        fx.value=''; fy.value=''; pin.style.display='none';
+        st.textContent='还没钉点：点地图任意位置放金蛋，不点就只按区域显示';
+      }});
+    }})();
+    </script>"""
 
 
 @app.route("/map")
@@ -894,13 +1008,17 @@ def campus_map():
     eggs = db().execute("SELECT * FROM eggs ORDER BY id").fetchall()
     by_zone = {z["key"]: [] for z in ZONES}
     unassigned = []
+    pinned = [e for e in eggs if e["x"] is not None and e["y"] is not None]
     for e in eggs:
         if e["zone"] in by_zone:
             by_zone[e["zone"]].append(e)
-        else:
+        elif e not in pinned:
+            # 钉了点的蛋已在地图上精确显示，不再进“位置保密”卡片
             unassigned.append(e)
+    # 区域汇总只算没钉点的蛋，避免和精确钉点重复显示
     zone_stats = {
-        key: (len(lst), sum(e["quota"] - e["claimed"] for e in lst))
+        key: (len([e for e in lst if e["x"] is None]),
+              sum(e["quota"] - e["claimed"] for e in lst if e["x"] is None))
         for key, lst in by_zone.items()
     }
 
@@ -910,6 +1028,8 @@ def campus_map():
             remaining = e["quota"] - e["claimed"]
             done = remaining <= 0
             clue = esc(e["clue"]) if e["clue"] else "没有线索，靠眼力找"
+            if e["x"] is not None:
+                clue += "（已在地图上钉点）"
             left = "已抢完" if done else f"剩 {remaining} 个名额"
             rows += (f'<div class="zone-egg{" done" if done else ""}">'
                      f'<span class="tier-name">{TIERS[e["tier"]]["name"]}</span>'
@@ -919,7 +1039,9 @@ def campus_map():
 
     panels = ""
     for zone in ZONES:
-        n_eggs, remaining = zone_stats[zone["key"]]
+        lst = by_zone[zone["key"]]
+        n_eggs = len(lst)
+        remaining = sum(e["quota"] - e["claimed"] for e in lst)
         summary = (f"共 {n_eggs} 个蛋 · 还剩 {remaining} 个名额" if n_eggs
                    else "暂时没有藏蛋")
         panels += (f'<div class="card zone-panel" id="panel-{zone["key"]}">'
@@ -933,24 +1055,41 @@ def campus_map():
                    f'还剩 {n_left} 个名额，藏在哪儿先不告诉你</div>'
                    f'{egg_rows(unassigned)}</div>')
 
+    for e in pinned:
+        zone_name = ZONE_NAMES.get(e["zone"], "地图钉点")
+        panels += (f'<div class="card zone-panel" id="panel-egg-{e["id"]}">'
+                   f'<h2>{TIERS[e["tier"]]["name"]} · {zone_name}</h2>'
+                   f'{egg_rows([e])}</div>')
+
     body = f"""<div class="eyebrow" style="margin-top:30px">Campus Map</div>
     <h1>校园藏蛋地图</h1><div class="hairline"></div>
-    <div class="map-wrap">{campus_map_svg(zone_stats)}</div>
-    <div class="map-note">墨轩湖校区地图 · 上北下南 · 点区域看线索 · 数字为剩余名额</div>
+    <div class="map-wrap">{campus_map_svg(zone_stats, pins=pinned)}</div>
+    <div class="map-note">墨轩湖校区地图 · 上北下南 · 点区域或金蛋钉点看线索 · 数字为剩余名额</div>
     <div id="zone-hint" class="card center"><span class="muted">
-    点地图上的区域，看看那里藏了什么蛋、有什么线索。</span></div>
+    点地图上的区域或小金蛋，看看那里藏了什么蛋、有什么线索。</span></div>
     {panels}
     <script>
-    function showZone(key){{
+    function showPanel(id){{
       document.querySelectorAll('.zone-panel').forEach(function(p){{p.classList.remove('show');}});
-      document.querySelectorAll('.campus-map .zone').forEach(function(z){{z.classList.remove('active');}});
-      var panel=document.getElementById('panel-'+key);
+      var panel=document.getElementById(id);
       if(panel){{panel.classList.add('show');
         panel.scrollIntoView({{behavior:'smooth',block:'nearest'}});}}
-      var g=document.querySelector('.campus-map .zone[data-zone="'+key+'"]');
-      if(g){{g.classList.add('active');}}
       var hint=document.getElementById('zone-hint');
       if(hint){{hint.style.display='none';}}
+    }}
+    function showZone(key){{
+      document.querySelectorAll('.campus-map .zone').forEach(function(z){{z.classList.remove('active');}});
+      document.querySelectorAll('.campus-map .egg-pin').forEach(function(z){{z.classList.remove('active');}});
+      var g=document.querySelector('.campus-map .zone[data-zone="'+key+'"]');
+      if(g){{g.classList.add('active');}}
+      showPanel('panel-'+key);
+    }}
+    function showEgg(id){{
+      document.querySelectorAll('.campus-map .zone').forEach(function(z){{z.classList.remove('active');}});
+      document.querySelectorAll('.campus-map .egg-pin').forEach(function(z){{z.classList.remove('active');}});
+      var g=document.querySelector('.campus-map .egg-pin[data-egg="'+id+'"]');
+      if(g){{g.classList.add('active');}}
+      showPanel('panel-egg-'+id);
     }}
     </script>"""
     return page("校园藏蛋地图", body, player)
@@ -988,11 +1127,14 @@ def admin():
         zone_name = ZONE_NAMES.get(e["zone"]) or (
             f"位置保密/其他（旧区域：{LEGACY_ZONE_NAMES[e['zone']]}）"
             if e["zone"] in LEGACY_ZONE_NAMES else "未指定")
+        pin_note = (f"<br><span class=\"muted\">已钉点 {e['x']:.0f}%,{e['y']:.0f}%</span>"
+                    if e["x"] is not None else "")
         egg_rows += (f"<tr><td>{esc(e['code_no'])}</td><td>{TIERS[e['tier']]['name']}</td>"
                      f"<td>{e['claimed']}/{e['quota']}（剩{e['quota']-e['claimed']}）</td>"
-                     f"<td>{esc(zone_name)}</td><td>{esc(e['clue']) or '—'}</td>"
+                     f"<td>{esc(zone_name)}{pin_note}</td><td>{esc(e['clue']) or '—'}</td>"
                      f"<td>{esc(e['note'])}</td>"
-                     f"""<td><form method="post" action="/admin/reset_egg" style="display:inline">
+                     f"""<td><a href="/admin/egg/{e['id']}/position">定位置</a>
+                     <form method="post" action="/admin/reset_egg" style="display:inline">
                      <input type="hidden" name="egg_id" value="{e['id']}">
                      <button>重置</button></form></td></tr>""")
     board_rows = ""
@@ -1025,6 +1167,8 @@ def admin():
       </select></label>
     <label>线索（给同学看的模糊提示，如“讲台侧面”）<input name="clue" placeholder="可选，地图页会显示"></label>
     <label>备注（仅管理员可见，如精确藏点）<input name="note" placeholder="可选"></label>
+    <p class="muted" style="margin:10px 0 0">在地图上钉位置（可选，本批蛋都钉在这一点；不点就只按上面的区域显示）</p>
+    {map_picker_html()}
     <button class="btn">生成</button></form></div>
 
     <div class="card"><h2>活动设置</h2>
@@ -1060,6 +1204,7 @@ def admin_generate():
     if zone not in ZONE_NAMES:
         zone = ""
     clue = request.form.get("clue", "").strip()[:100]
+    x, y = parse_map_xy(request.form)
     conn = db()
     start = conn.execute("SELECT COUNT(*) n FROM eggs").fetchone()["n"]
     for i in range(count):
@@ -1069,11 +1214,52 @@ def admin_generate():
             start += 1
             code_no = f"EGG-{start + i + 1:03d}"
         conn.execute(
-            "INSERT INTO eggs(code_no,tier,points,quota,note,zone,clue,created_at) "
-            "VALUES(?,?,?,?,?,?,?,?)",
-            (code_no, tier, TIERS[tier]["points"], quota, note, zone, clue, now_str()))
+            "INSERT INTO eggs(code_no,tier,points,quota,note,zone,clue,x,y,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (code_no, tier, TIERS[tier]["points"], quota, note, zone, clue, x, y, now_str()))
     conn.commit()
     return redirect(url_for("admin"))
+
+
+@app.route("/admin/egg/<int:egg_id>/position", methods=["GET", "POST"])
+def admin_egg_position(egg_id):
+    if not admin_required():
+        abort(403)
+    conn = db()
+    egg = conn.execute("SELECT * FROM eggs WHERE id=?", (egg_id,)).fetchone()
+    if not egg:
+        abort(404)
+    if request.method == "POST":
+        if request.form.get("action") == "clear":
+            x = y = None
+        else:
+            x, y = parse_map_xy(request.form)
+        zone = request.form.get("zone", "").strip()
+        if zone not in ZONE_NAMES:
+            zone = ""
+        conn.execute("UPDATE eggs SET x=?, y=?, zone=? WHERE id=?",
+                     (x, y, zone, egg_id))
+        conn.commit()
+        return redirect(url_for("admin"))
+    initial = (egg["x"], egg["y"]) if egg["x"] is not None else None
+    zone_options = "".join(
+        f'<option value="{z["key"]}"{" selected" if egg["zone"] == z["key"] else ""}>'
+        f'{z["name"]}</option>' for z in ZONES)
+    body = f"""<h1>定位置</h1>
+    <div class="card"><h2>{esc(egg['code_no'])} · {TIERS[egg['tier']]['name']}</h2>
+    <p class="muted">点地图任意位置把这颗蛋钉在那里，同学在地图页能看到精确钉点；
+    不钉点就只按区域汇总显示。区域和钉点互不影响。</p>
+    <form method="post">
+    <label>藏蛋区域（列表归类用）<select name="zone">
+      <option value="">未指定（位置保密）</option>{zone_options}</select></label>
+    {map_picker_html(initial)}
+    <button class="btn">保存位置</button>
+    <button class="btn" name="action" value="clear"
+      style="background:none;border:1px solid rgba(201,164,92,.5);color:#e8cf96">
+      清除钉点（回到区域显示）</button>
+    </form>
+    <p style="text-align:center;margin-top:14px"><a href="/admin">回管理后台</a></p></div>"""
+    return page("定位置", body)
 
 
 @app.route("/admin/print")
