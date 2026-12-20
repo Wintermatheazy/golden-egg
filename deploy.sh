@@ -7,8 +7,13 @@ mkdir -p /opt/golden-egg
 cd /opt/golden-egg
 curl -fsSL --retry 10 --retry-all-errors --retry-delay 2 -o app.py "https://cdn.jsdelivr.net/gh/Wintermatheazy/golden-egg@main/app.py"
 python3 -m venv .venv
-.venv/bin/pip install -q -i https://mirrors.cloud.tencent.com/pypi/simple flask qrcode pillow
-cat > /etc/systemd/system/golden-egg.service <<'EOF'
+.venv/bin/pip install -q -i https://mirrors.cloud.tencent.com/pypi/simple flask qrcode pillow python-docx
+# Secrets live only on the server, never in this repo.
+if [ ! -f /opt/golden-egg/secrets.env ]; then
+  umask 077
+  printf 'ADMIN_PASSWORD=egg-%s\nSECRET_KEY=%s\n' "$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')" "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" > /opt/golden-egg/secrets.env
+fi
+cat > /etc/systemd/system/golden-egg.service <<'UNIT'
 [Unit]
 Description=Golden Egg
 After=network.target
@@ -16,13 +21,12 @@ After=network.target
 WorkingDirectory=/opt/golden-egg
 Environment=PORT=80
 Environment=BASE_URL=http://139.199.231.118
-Environment=ADMIN_PASSWORD=egg-b6826d
-Environment=SECRET_KEY=3d7fbcfbe5508f4c64dc406548615edd9041827aaabf9d44
+EnvironmentFile=/opt/golden-egg/secrets.env
 ExecStart=/opt/golden-egg/.venv/bin/python app.py
 Restart=always
 [Install]
 WantedBy=multi-user.target
-EOF
+UNIT
 systemctl daemon-reload
 systemctl enable golden-egg
 systemctl restart golden-egg
